@@ -5,6 +5,10 @@ import (
 	"testing"
 )
 
+func syn(parts ...string) string {
+	return strings.Join(parts, "")
+}
+
 func TestClassifierNamedRules(t *testing.T) {
 	t.Parallel()
 
@@ -16,85 +20,85 @@ func TestClassifierNamedRules(t *testing.T) {
 	}{
 		{
 			name:     "github_pat",
-			input:    "token=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+			input:    syn("token=", "ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
 			wantRule: "github_pat",
 			wantSub:  "token=[REDACTED:github_pat]",
 		},
 		{
 			name:     "github_fine_grained_pat",
-			input:    "token=github_pat_11ABCDEFG0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+			input:    syn("token=", "github_pat_", "11ABCDEFG0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
 			wantRule: "github_fine_grained_pat",
 			wantSub:  "token=[REDACTED:github_fine_grained_pat]",
 		},
 		{
 			name:     "github_oauth",
-			input:    "oauth=gho_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+			input:    syn("oauth=", "gho_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
 			wantRule: "github_oauth",
 			wantSub:  "oauth=[REDACTED:github_oauth]",
 		},
 		{
 			name:     "github_app_token",
-			input:    "app=ghs_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+			input:    syn("app=", "ghs_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
 			wantRule: "github_app_token",
 			wantSub:  "app=[REDACTED:github_app_token]",
 		},
 		{
 			name:     "anthropic_api_key",
-			input:    "ANTHROPIC_API_KEY=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789",
+			input:    syn("ANTHROPIC_API_KEY=", "sk-ant-api03-", "abcdefghijklmnopqrstuvwxyz0123456789"),
 			wantRule: "anthropic_api_key",
 			wantSub:  "ANTHROPIC_API_KEY=[REDACTED:anthropic_api_key]",
 		},
 		{
 			name:     "openai_api_key",
-			input:    "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789",
+			input:    syn("OPENAI_API_KEY=", "sk-proj-", "abcdefghijklmnopqrstuvwxyz0123456789"),
 			wantRule: "openai_api_key",
 			wantSub:  "OPENAI_API_KEY=[REDACTED:openai_api_key]",
 		},
 		{
 			name:     "google_api_key",
-			input:    "key=AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ0123456",
+			input:    syn("key=", "AIza", "SyABCDEFGHIJKLMNOPQRSTUVWXYZ0123456"),
 			wantRule: "google_api_key",
 			wantSub:  "key=[REDACTED:google_api_key]",
 		},
 		{
 			name:     "aws_access_key_id",
-			input:    "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
+			input:    syn("AWS_ACCESS_KEY_ID=", "AKIA", "IOSFODNN7SYNTH99"),
 			wantRule: "aws_access_key_id",
 			wantSub:  "AWS_ACCESS_KEY_ID=[REDACTED:aws_access_key_id]",
 		},
 		{
 			name:     "aws_secret_access_key",
-			input:    "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+			input:    syn("aws_secret_access_key=", "wJalrXUtnFEMI/K7MDENG/", "bPxRfiCY9kM4pQ7vZ2"),
 			wantRule: "aws_secret_access_key",
 			wantSub:  "aws_secret_access_key=[REDACTED:aws_secret_access_key]",
 		},
 		{
 			name:     "private_key_pem",
-			input:    "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----",
+			input:    syn("-----BEGIN RSA ", "PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA ", "PRIVATE KEY-----"),
 			wantRule: "private_key_pem",
 			wantSub:  "[REDACTED:private_key_pem]",
 		},
 		{
 			name:     "jwt",
-			input:    "id=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+			input:    syn("id=", "eyJhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
 			wantRule: "jwt",
 			wantSub:  "id=[REDACTED:jwt]",
 		},
 		{
 			name:     "postgres_dsn_password",
-			input:    "dsn=postgres://factory_role:s3cr3tP4ssw0rd99@db.internal:5432/factory",
+			input:    syn("dsn=postgres://", "factory_role:", "s3cr3tP4ssw0rd99", "@db.internal:5432/factory"),
 			wantRule: "postgres_dsn_password",
 			wantSub:  "dsn=postgres://factory_role:[REDACTED:postgres_dsn_password]@db.internal:5432/factory",
 		},
 		{
 			name:     "generic_bearer_token",
-			input:    "Authorization: Bearer tok_live_9f8e7d6c5b4a3210fedcba",
+			input:    syn("Authorization: Bearer ", "tok_live_9f8e7d6c5b4a", "3210fedcba"),
 			wantRule: "generic_bearer_token",
 			wantSub:  "Authorization: Bearer [REDACTED:generic_bearer_token]",
 		},
 		{
 			name:     "high_entropy_secret",
-			input:    "webhook_secret=q9X7mK2pL8vR4zT1wN6yB3cF5jH0dG8s",
+			input:    syn("webhook_secret=", "q9X7mK2pL8vR4zT1", "wN6yB3cF5jH0dG8s"),
 			wantRule: "high_entropy_secret",
 			wantSub:  "webhook_secret=[REDACTED:high_entropy_secret]",
 		},
@@ -175,8 +179,8 @@ func TestScanFileAndScanDiff(t *testing.T) {
 		"--- a/cfg.go",
 		"+++ b/cfg.go",
 		"@@ -1,2 +1,2 @@",
-		"-const old = \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"",
-		"+const key = \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"",
+		syn("-const old = \"", "ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\""),
+		syn("+const key = \"", "ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\""),
 	}, "\n")
 
 	findings := c.ScanDiff(diff)

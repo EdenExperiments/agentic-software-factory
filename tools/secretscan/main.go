@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
@@ -50,7 +51,7 @@ func run(args []string) int {
 }
 
 func scanStaged(c *secretclassifier.Classifier) (int, error) {
-	out, err := exec.Command("git", "diff", "--cached", "--no-color", "-U0").Output()
+	out, err := exec.Command("git", "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false", "-c", "core.fsmonitor=false", "diff", "--cached", "--no-color", "-U0").Output()
 	if err != nil {
 		return 0, fmt.Errorf("git diff --cached: %w", err)
 	}
@@ -62,7 +63,7 @@ func scanStaged(c *secretclassifier.Classifier) (int, error) {
 }
 
 func scanAllTracked(c *secretclassifier.Classifier) (int, error) {
-	out, err := exec.Command("git", "ls-files", "-z").Output()
+	out, err := exec.Command("git", "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false", "-c", "core.fsmonitor=false", "ls-files", "-z").Output()
 	if err != nil {
 		return 0, fmt.Errorf("git ls-files: %w", err)
 	}
@@ -82,7 +83,7 @@ func scanPaths(c *secretclassifier.Classifier, paths []string) (int, error) {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
-		data, err := os.ReadFile(p)
+		data, err := readFileViaRoot(p)
 		if err != nil {
 			return total, fmt.Errorf("read %s: %w", p, err)
 		}
@@ -93,4 +94,19 @@ func scanPaths(c *secretclassifier.Classifier, paths []string) (int, error) {
 		total += len(findings)
 	}
 	return total, nil
+}
+
+func readFileViaRoot(path string) ([]byte, error) {
+	cleanPath := filepath.Clean(path)
+	root, err := os.OpenRoot(filepath.Dir(cleanPath))
+	if err != nil {
+		return nil, fmt.Errorf("open root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	data, err := root.ReadFile(filepath.Base(cleanPath))
+	if err != nil {
+		return nil, fmt.Errorf("read file: %w", err)
+	}
+	return data, nil
 }

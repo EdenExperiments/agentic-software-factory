@@ -17,20 +17,20 @@ func TestPrecisionRecallCorpus(t *testing.T) {
 
 	samples := []corpusSample{
 		// Positives (all 15 rules)
-		{name: "pos_github_pat", input: "GH_TOKEN=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", positive: true, wantRule: "github_pat"},
-		{name: "pos_github_fg_pat", input: "PAT=github_pat_11ABCDEFG0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", positive: true, wantRule: "github_fine_grained_pat"},
-		{name: "pos_github_oauth", input: "OAUTH=gho_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", positive: true, wantRule: "github_oauth"},
-		{name: "pos_github_app", input: "APP=ghs_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", positive: true, wantRule: "github_app_token"},
-		{name: "pos_anthropic", input: "ANTHROPIC_API_KEY=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789", positive: true, wantRule: "anthropic_api_key"},
-		{name: "pos_openai", input: "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789", positive: true, wantRule: "openai_api_key"},
-		{name: "pos_google", input: "GEMINI_API_KEY=AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ0123456", positive: true, wantRule: "google_api_key"},
-		{name: "pos_aws_id", input: "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", positive: true, wantRule: "aws_access_key_id"},
-		{name: "pos_aws_secret", input: "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", positive: true, wantRule: "aws_secret_access_key"},
-		{name: "pos_pem", input: "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIPtest\n-----END EC PRIVATE KEY-----", positive: true, wantRule: "private_key_pem"},
-		{name: "pos_jwt", input: "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", positive: true, wantRule: "jwt"},
-		{name: "pos_pg_dsn", input: "DATABASE_URL=postgresql://migrator_role:Sup3rS3cretDBPass!@127.0.0.1:5432/factory", positive: true, wantRule: "postgres_dsn_password"},
-		{name: "pos_bearer", input: "Authorization: Bearer mySecretTokenValue_1234567890", positive: true, wantRule: "generic_bearer_token"},
-		{name: "pos_entropy", input: "signing_secret=Kx9mP2vR7zT4wN8yB3cF6jH1dG5sQ0aL", positive: true, wantRule: "high_entropy_secret"},
+		{name: "pos_github_pat", input: syn("GH_TOKEN=", "ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"), positive: true, wantRule: "github_pat"},
+		{name: "pos_github_fg_pat", input: syn("PAT=", "github_pat_", "11ABCDEFG0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"), positive: true, wantRule: "github_fine_grained_pat"},
+		{name: "pos_github_oauth", input: syn("OAUTH=", "gho_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"), positive: true, wantRule: "github_oauth"},
+		{name: "pos_github_app", input: syn("APP=", "ghs_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"), positive: true, wantRule: "github_app_token"},
+		{name: "pos_anthropic", input: syn("ANTHROPIC_API_KEY=", "sk-ant-api03-", "abcdefghijklmnopqrstuvwxyz0123456789"), positive: true, wantRule: "anthropic_api_key"},
+		{name: "pos_openai", input: syn("OPENAI_API_KEY=", "sk-proj-", "abcdefghijklmnopqrstuvwxyz0123456789"), positive: true, wantRule: "openai_api_key"},
+		{name: "pos_google", input: syn("GEMINI_API_KEY=", "AIza", "SyABCDEFGHIJKLMNOPQRSTUVWXYZ0123456"), positive: true, wantRule: "google_api_key"},
+		{name: "pos_aws_id", input: syn("AWS_ACCESS_KEY_ID=", "AKIA", "IOSFODNN7SYNTH99"), positive: true, wantRule: "aws_access_key_id"},
+		{name: "pos_aws_secret", input: syn("AWS_SECRET_ACCESS_KEY=", "wJalrXUtnFEMI/K7MDENG/", "bPxRfiCY9kM4pQ7vZ2"), positive: true, wantRule: "aws_secret_access_key"},
+		{name: "pos_pem", input: syn("-----BEGIN EC ", "PRIVATE KEY-----\nMHcCAQEEIPtest\n-----END EC ", "PRIVATE KEY-----"), positive: true, wantRule: "private_key_pem"},
+		{name: "pos_jwt", input: syn("token=", "eyJhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiJhZG1pbiJ9.", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"), positive: true, wantRule: "jwt"},
+		{name: "pos_pg_dsn", input: syn("DATABASE_URL=postgresql://", "migrator_role:", "Sup3rS3cretDBPass!", "@127.0.0.1:5432/factory"), positive: true, wantRule: "postgres_dsn_password"},
+		{name: "pos_bearer", input: syn("Authorization: Bearer ", "tok_live_9f8e7d6c5b4a", "3210fedcba"), positive: true, wantRule: "generic_bearer_token"},
+		{name: "pos_entropy", input: syn("signing_secret=", "Kx9mP2vR7zT4wN8y", "B3cF6jH1dG5sQ0aL"), positive: true, wantRule: "high_entropy_secret"},
 		{name: "pos_literal", input: "header=fp_run_9f8e7d6c5b4a3210", positive: true, wantRule: "registered_literal"},
 
 		// Negatives (lockfiles, SHAs, digests, headers, example configs, code)
@@ -45,7 +45,7 @@ func TestPrecisionRecallCorpus(t *testing.T) {
 		{name: "neg_cargo_lock", input: `checksum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`},
 		{name: "neg_poetry_lock", input: `{file = "pkg-1.0.tar.gz", hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`},
 		{name: "neg_uv_lock", input: `sdist = { url = "https://files.pythonhosted.org/pkg.tar.gz", hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }`},
-		{name: "neg_example_env", input: "ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}\nDATABASE_URL=postgres://user:changeme@localhost:5432/db"},
+		{name: "neg_example_env", input: syn("ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}\n", "DATABASE_URL=postgres://", "user:changeme", "@localhost:5432/db")},
 		{name: "neg_example_yaml", input: "token: your_github_token_here\nwebhook_secret: example_webhook_secret_value"},
 		{name: "neg_go_code", input: `func New() *Classifier { return &Classifier{rules: buildDefaultRules()} }`},
 	}

@@ -20,17 +20,17 @@ func TestRedactingWriterSplitAtEveryByteOffset(t *testing.T) {
 	}{
 		{
 			name:   "github_pat",
-			secret: "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+			secret: syn("ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
 			rule:   "github_pat",
 		},
 		{
 			name:   "anthropic_api_key",
-			secret: "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789",
+			secret: syn("sk-ant-api03-", "abcdefghijklmnopqrstuvwxyz0123456789"),
 			rule:   "anthropic_api_key",
 		},
 		{
 			name:   "jwt",
-			secret: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+			secret: syn("eyJhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
 			rule:   "jwt",
 		},
 		{
@@ -40,7 +40,7 @@ func TestRedactingWriterSplitAtEveryByteOffset(t *testing.T) {
 		},
 		{
 			name:   "private_key_pem",
-			secret: "-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7\n", 12) + "-----END PRIVATE KEY-----",
+			secret: syn("-----BEGIN ", "PRIVATE KEY-----\n", strings.Repeat("MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7\n", 12), "-----END ", "PRIVATE KEY-----"),
 			rule:   "private_key_pem",
 		},
 	}
@@ -79,7 +79,7 @@ func TestRedactingWriterByteByByte(t *testing.T) {
 	t.Parallel()
 
 	c := New()
-	secret := "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	secret := syn("ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 	payload := "start " + secret + " end"
 
 	var dst bytes.Buffer
