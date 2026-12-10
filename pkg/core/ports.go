@@ -4,6 +4,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"time"
 )
 
@@ -74,6 +75,7 @@ func (p BudgetPool) IsValid() bool {
 type BudgetReserveRequest struct {
 	RunID             string
 	RepoFullName      string
+	TaskKey           string
 	Pool              BudgetPool
 	ClaimEpoch        int64
 	AmountUSD         float64
@@ -107,6 +109,19 @@ type BudgetPort interface {
 	Release(ctx context.Context, reservationID string, claimEpoch int64) error
 }
 
+// BudgetLeaseRenewer extends the TTL of an active budget reservation during long runs.
+type BudgetLeaseRenewer interface {
+	Renew(ctx context.Context, reservationID string, claimEpoch int64, ttl time.Duration) error
+}
+
+// ArtifactStorePort persists and reads redacted per-run artifacts.
+type ArtifactStorePort interface {
+	WriteArtifact(ctx context.Context, repoFullName, runID, name string, data []byte) error
+	OpenWriter(ctx context.Context, repoFullName, runID, name string) (io.WriteCloser, error)
+	ReadArtifact(ctx context.Context, repoFullName, runID, name string) ([]byte, error)
+	ListArtifacts(ctx context.Context, repoFullName, runID string) ([]string, error)
+}
+
 // LLMUsage records 4-bucket token accounting and metered USD cost for an LLM call.
 type LLMUsage struct {
 	InputTokens      int64   `json:"input_tokens"`
@@ -118,22 +133,33 @@ type LLMUsage struct {
 
 // LLMCompletionRequest describes a single-shot structured JSON completion request.
 type LLMCompletionRequest struct {
-	ModelAlias   string          `json:"model_alias"`
-	SystemPrompt string          `json:"system_prompt"`
-	UserPrompt   string          `json:"user_prompt"`
-	JSONSchema   json.RawMessage `json:"json_schema,omitempty"`
-	CacheKey     string          `json:"cache_key,omitempty"`
-	MaxTokens    int             `json:"max_tokens,omitempty"`
-	Temperature  float64         `json:"temperature,omitempty"`
-	Timeout      time.Duration   `json:"timeout,omitempty"`
+	ModelAlias        string          `json:"model_alias"`
+	SystemPrompt      string          `json:"system_prompt"`
+	StaticPrefix      string          `json:"static_prefix,omitempty"`
+	UserPrompt        string          `json:"user_prompt"`
+	JSONSchema        json.RawMessage `json:"json_schema,omitempty"`
+	CacheKey          string          `json:"cache_key,omitempty"`
+	EnablePromptCache bool            `json:"enable_prompt_cache,omitempty"`
+	OnHeadersReady    func()          `json:"-"`
+	RunID             string          `json:"run_id,omitempty"`
+	RepoFullName      string          `json:"repo_full_name,omitempty"`
+	TaskKey           string          `json:"task_key,omitempty"`
+	Pool              BudgetPool      `json:"pool,omitempty"`
+	ClaimEpoch        int64           `json:"claim_epoch,omitempty"`
+	MaxTokens         int             `json:"max_tokens,omitempty"`
+	Temperature       float64         `json:"temperature,omitempty"`
+	Timeout           time.Duration   `json:"timeout,omitempty"`
 }
 
 // LLMCompletionResponse contains the structured JSON output and usage from an LLM call.
 type LLMCompletionResponse struct {
 	RawJSON      json.RawMessage `json:"raw_json"`
 	Model        string          `json:"model"`
+	Provider     string          `json:"provider,omitempty"`
 	Usage        LLMUsage        `json:"usage"`
 	FinishReason string          `json:"finish_reason"`
+	CacheApplied bool            `json:"cache_applied,omitempty"`
+	Aborted      bool            `json:"aborted,omitempty"`
 }
 
 // LLMCompletionPort executes single-shot structured JSON completions via llmproxy.
