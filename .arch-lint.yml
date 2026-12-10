@@ -8,160 +8,47 @@ excludeFiles:
 allow:
   depOnAnyVendor: true
 
+# Future Slice 2+ components (pkg/reviewengine, pkg/agentspecs, internal/{agentruntime,codeintel,durable,llmproxy,factory,reviewservice,ops}, cmd/*)
+# are added here as those directories are created; .golangci.yml depguard enforces all future Tier 0/1/2 boundaries ahead of time.
 components:
   # Tier 0: Pure Domain (Zero I/O)
   pkg_core:
     in: pkg/core/**
-  pkg_reviewengine:
-    in: pkg/reviewengine/**
-  pkg_agentspecs:
-    in: pkg/agentspecs/**
   pkg_secretclassifier:
     in: pkg/secretclassifier/**
 
   # Tier 1: Adapters, Extractors & Ports
-  internal_agentruntime:
-    in: internal/agentruntime/**
-  internal_codeintel:
-    in: internal/codeintel/**
   internal_forge:
     in: internal/forge/**
-  internal_durable:
-    in: internal/durable/**
-  internal_llmproxy:
-    in: internal/llmproxy/**
 
   # Tier 2: Services & Entrypoints
-  internal_factory:
-    in: internal/factory/**
-  internal_reviewservice:
-    in: internal/reviewservice/**
   internal_ingress:
     in: internal/ingress/**
-  internal_ops:
-    in: internal/ops/**
-  cmd_factoryd:
-    in: cmd/factoryd/**
-  cmd_reviewctl:
-    in: cmd/reviewctl/**
 
   # Tools
   tools_secretscan:
     in: tools/secretscan/**
 
 deps:
-  # Tier 0 dependencies (acyclic, pure)
-  pkg_secretclassifier:
-    mayDependOn: []
+  # Tier 0 dependencies (acyclic, pure; pkg_secretclassifier has no internal deps)
   pkg_core:
     mayDependOn:
-      - pkg_secretclassifier
-  pkg_agentspecs:
-    mayDependOn:
       - pkg_core
-      - pkg_secretclassifier
-  pkg_reviewengine:
-    mayDependOn:
-      - pkg_core
-      - pkg_agentspecs
       - pkg_secretclassifier
 
   # Tier 1 dependencies (Tier 0 only; sibling isolation enforced)
-  internal_agentruntime:
-    mayDependOn:
-      - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
-      - pkg_secretclassifier
-  internal_codeintel:
-    mayDependOn:
-      - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
-      - pkg_secretclassifier
   internal_forge:
     mayDependOn:
+      - internal_forge
       - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
-      - pkg_secretclassifier
-  internal_durable:
-    mayDependOn:
-      - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
-      - pkg_secretclassifier
-  internal_llmproxy:
-    mayDependOn:
-      - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
       - pkg_secretclassifier
 
-  # Tier 2 dependencies (Tier 1 + Tier 0; factory <-> reviewservice isolated)
-  internal_factory:
-    mayDependOn:
-      - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
-      - pkg_secretclassifier
-      - internal_agentruntime
-      - internal_codeintel
-      - internal_forge
-      - internal_durable
-      - internal_llmproxy
-  internal_reviewservice:
-    mayDependOn:
-      - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
-      - pkg_secretclassifier
-      - internal_agentruntime
-      - internal_codeintel
-      - internal_forge
-      - internal_durable
-      - internal_llmproxy
+  # Tier 2 dependencies (Tier 1 + Tier 0)
   internal_ingress:
     mayDependOn:
       - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
       - pkg_secretclassifier
       - internal_forge
-      - internal_durable
-  internal_ops:
-    mayDependOn:
-      - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
-      - pkg_secretclassifier
-      - internal_durable
-  cmd_factoryd:
-    mayDependOn:
-      - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
-      - pkg_secretclassifier
-      - internal_agentruntime
-      - internal_codeintel
-      - internal_forge
-      - internal_durable
-      - internal_llmproxy
-      - internal_factory
-      - internal_reviewservice
-      - internal_ingress
-      - internal_ops
-  cmd_reviewctl:
-    mayDependOn:
-      - pkg_core
-      - pkg_reviewengine
-      - pkg_agentspecs
-      - pkg_secretclassifier
-      - internal_agentruntime
-      - internal_codeintel
-      - internal_forge
-      - internal_llmproxy
-      - internal_reviewservice
 
   # Tools
   tools_secretscan:

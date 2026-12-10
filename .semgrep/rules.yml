@@ -5,13 +5,14 @@ rules:
     message: >-
       Comparing secret, token, signature, or HMAC values with ==, !=, or bytes.Equal
       leaks timing information. Use crypto/subtle.ConstantTimeCompare or hmac.Equal.
-    pattern-either:
-      - pattern: $A == $B
-      - pattern: $A != $B
-      - pattern: bytes.Equal($A, $B)
-    metavariable-regex:
-      metavariable: $A
-      regex: (?i).*(secret|token|signature|sig|hmac|digest|apikey|api_key|password|passwd).*
+    patterns:
+      - pattern-either:
+          - pattern: $A == $B
+          - pattern: $A != $B
+          - pattern: bytes.Equal($A, $B)
+      - metavariable-regex:
+          metavariable: $A
+          regex: (?i).*(secret|token|signature|sig|hmac|digest|apikey|api_key|password|passwd).*
 
   - id: go-exec-shell-interpolation
     languages: [go]
@@ -19,17 +20,18 @@ rules:
     message: >-
       Avoid invoking a shell (sh/bash -c) with dynamic or interpolated commands in os/exec.
       Pass the binary and argument slice directly to exec.CommandContext.
-    pattern-either:
-      - pattern: exec.Command("sh", "-c", $CMD, ...)
-      - pattern: exec.Command("bash", "-c", $CMD, ...)
-      - pattern: exec.Command("/bin/sh", "-c", $CMD, ...)
-      - pattern: exec.Command("/bin/bash", "-c", $CMD, ...)
-      - pattern: exec.CommandContext($CTX, "sh", "-c", $CMD, ...)
-      - pattern: exec.CommandContext($CTX, "bash", "-c", $CMD, ...)
-      - pattern: exec.CommandContext($CTX, "/bin/sh", "-c", $CMD, ...)
-      - pattern: exec.CommandContext($CTX, "/bin/bash", "-c", $CMD, ...)
-    pattern-not-inside: |
-      exec.Command(..., "...", ...)
+    patterns:
+      - pattern-either:
+          - pattern: exec.Command("sh", "-c", $CMD, ...)
+          - pattern: exec.Command("bash", "-c", $CMD, ...)
+          - pattern: exec.Command("/bin/sh", "-c", $CMD, ...)
+          - pattern: exec.Command("/bin/bash", "-c", $CMD, ...)
+          - pattern: exec.CommandContext($CTX, "sh", "-c", $CMD, ...)
+          - pattern: exec.CommandContext($CTX, "bash", "-c", $CMD, ...)
+          - pattern: exec.CommandContext($CTX, "/bin/sh", "-c", $CMD, ...)
+          - pattern: exec.CommandContext($CTX, "/bin/bash", "-c", $CMD, ...)
+      - pattern-not-inside: |
+          exec.Command(..., "...", ...)
 
   - id: go-math-rand-in-security-context
     languages: [go]
@@ -77,8 +79,9 @@ rules:
       Host git invocations must use hardened flags (-c core.hooksPath=/dev/null,
       -c core.symlinks=false, -c core.fsmonitor=false, GIT_CONFIG_NOSYSTEM=1,
       GIT_CONFIG_GLOBAL=/dev/null) and never run inside agent-writable .git directories.
-    pattern-either:
-      - pattern: exec.Command("git", ...)
-      - pattern: exec.CommandContext($CTX, "git", ...)
-    pattern-not: exec.Command("git", "-c", "core.hooksPath=/dev/null", ...)
-    pattern-not: exec.CommandContext($CTX, "git", "-c", "core.hooksPath=/dev/null", ...)
+    patterns:
+      - pattern-either:
+          - pattern: exec.Command("git", ...)
+          - pattern: exec.CommandContext($CTX, "git", ...)
+      - pattern-not: exec.Command("git", "-c", "core.hooksPath=/dev/null", ...)
+      - pattern-not: exec.CommandContext($CTX, "git", "-c", "core.hooksPath=/dev/null", ...)
