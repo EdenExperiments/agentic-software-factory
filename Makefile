@@ -1,8 +1,9 @@
-.PHONY: all test lint arch-lint deadcode vuln semgrep mutation check-skills secretscan install-hooks db-up db-down check toolchain-check
+.PHONY: all test lint arch-lint deadcode vuln semgrep mutation check-skills secretscan install-hooks db-up db-down check toolchain-check build-sandbox
 
 SHELL := /usr/bin/env bash
 GO ?= go
 DOCKER ?= docker
+SANDBOX_IMAGE ?= ghcr.io/your-org/factory-sandbox-go:local
 ARCH_LINT_CONFIG := .arch-lint.yml
 SEMGREP_RULES := .semgrep/rules.yml
 SKILLS_SYNC_SCRIPT := scripts/check-skills-sync.sh
@@ -63,6 +64,10 @@ db-up:
 # Stop local Docker Compose services.
 db-down:
 	$(DOCKER) compose down
+
+# Build the reproducible Go 1.27 sandbox container image.
+build-sandbox:
+	$(DOCKER) build -f images/sandbox-go/Dockerfile -t $(SANDBOX_IMAGE) .
 
 # Full local verification suite.
 check: lint arch-lint deadcode vuln semgrep check-skills secretscan test
