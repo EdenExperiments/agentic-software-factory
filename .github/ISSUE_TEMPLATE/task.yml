@@ -1,0 +1,73 @@
+name: Factory Task
+description: Single-concern deliverable (1 Task = 1 focused PR) for factoryd
+title: "[Task]: "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Label Requirements (`issue_contract`)
+        - Apply **exactly one** `change:*` label: `change:feat`, `change:fix`, `change:chore`, `change:refactor`, `change:test`, or `change:docs`.
+        - Apply `factory:ready` when ready for dispatch (must be applied by a collaborator with `permission >= write`).
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the single concern and goal for this task.
+      placeholder: Implement <concern> in <package> so that <outcome>.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope_owning_paths
+    attributes:
+      label: Scope & Owning Paths
+      description: List the `owning_paths` (file paths or globs) this task owns and may modify.
+      placeholder: |
+        - pkg/core/workflow/**
+        - pkg/core/workflow/state_test.go
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance Criteria
+      description: Numbered acceptance criteria (`AC-1..N`). Each criterion should be testable and unambiguous.
+      placeholder: |
+        - AC-1: ...
+        - AC-2: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification
+      description: Exact verification commands (e.g., `go test ./...`, `make check`) that must pass before PR creation.
+      placeholder: |
+        go test -race ./pkg/core/workflow/...
+    validations:
+      required: true
+
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of Scope
+      description: Explicitly list what this task must NOT touch or implement.
+      placeholder: |
+        - Do not modify internal/factory/**
+        - Defer CLI wiring to a separate task
+    validations:
+      required: true
+
+  - type: textarea
+    id: blocked_by
+    attributes:
+      label: Blocked By (Optional)
+      description: Optional native GitHub `blocked by` issue references (e.g., `blocked by #12` or `blocked by owner/repo#34`).
+      placeholder: |
+        blocked by #12
+    validations:
+      required: false

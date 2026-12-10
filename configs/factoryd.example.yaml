@@ -1,0 +1,138 @@
+# Conservative host daemon configuration for factoryd.
+# Copy to /etc/factoryd/factoryd.yaml (or ./factoryd.local.yaml for local dev).
+# Daemon-level hard ceilings strictly override per-repo /factory.yml.
+
+version: 1
+
+data_dir: "/var/lib/factoryd"      # Must be on native Linux ext4 (never WSL /mnt/c)
+
+postgres:
+  migrator_url_env: "FACTORYD_MIGRATOR_DSN" # Role: migrator_role (DDL + River schema migrations via `factoryd migrate`)
+  factory_url_env: "FACTORYD_FACTORY_DSN"   # Role: factory_role (DML only at runtime)
+  review_url_env: "FACTORYD_REVIEW_DSN"     # Role: review_role (DML only at runtime)
+  ops_url_env: "FACTORYD_OPS_DSN"           # Role: ops_role (DML only at runtime)
+
+github:
+  auth_mode: app                   # app required for live repos; pat restricted to dry_run / dev
+  app_id: 123456
+  private_key_path: "/etc/factoryd/github-app.pem" # Host secret: 0600 permissions; daemon env vars via systemd EnvironmentFile (0600)
+  allow_public_repos: false        # Fail-closed on visibility: public repos until Public-Repo Hardening (Tasks 6.3a-6.3b) is enabled
+  commit_signing:
+    enabled: false                 # Optional host SSH/GPG bot commit signing (off by default)
+    format: "ssh"                  # ssh | gpg
+    key_path: ""
+  webhook:
+    enabled: false
+    listen_addr: "127.0.0.1:8081"
+    secret_env: "FACTORYD_WEBHOOK_SECRET"
+
+ops:
+  listen_addr: "127.0.0.1:8080"    # Loopback-only Ops API & UI
+  bearer_token_env: "FACTORYD_OPS_TOKEN" # Optional for loopback; required for non-loopback
+
+llm_proxy:
+  # Requires native Linux or WSL2 with native dockerd (systemd); Docker Desktop VM sockets are unsupported (checked by factoryd doctor)
+  # Dual isolated Docker --internal TCP bridges, both reconciled on startup with enable_icc=false before binding
+  writer_subnet: "10.200.28.0/24"
+  writer_listen_addr: "10.200.28.1:18080"
+  writer_docker_network: "factory_writer_net"
+  untrusted_subnet: "10.200.29.0/24"
+  untrusted_listen_addr: "10.200.29.1:18080"
+  untrusted_docker_network: "factory_untrusted_net"
+  allowed_endpoints:
+    - "/v1/messages"
+    - "/v1/chat/completions"
+    - "/v1/responses"
+    - "/v1beta/models/{model}:generateContent"
+    - "/v1beta/models/{model}:streamGenerateContent"
+  providers:
+    # Single-provider-capable default: API key env vars are only required for providers referenced by enabled model aliases
+    anthropic:
+      base_url: "https://api.anthropic.com"
+      api_key_env: "ANTHROPIC_API_KEY"
+    openai:
+      base_url: "https://api.openai.com/v1"
+      api_key_env: "OPENAI_API_KEY"
+    google:
+      base_url: "https://generativelanguage.googleapis.com"
+      api_key_env: "GEMINI_API_KEY"
+
+registry_proxy:
+  # Slice 4+ (Task 4.2b): Host GET-only allowlisted package proxy bound ONLY on factory_writer_net (never on factory_untrusted_net)
+  writer_listen_addr: "10.200.28.1:18081"
+  writer_default_enabled: false    # Default OFF for Writers unless factory:allow-new-deps or allowed_dep_prefixes
+  require_per_run_token: true
+  max_unknown_404_per_run: 5       # Circuit breaker (counts 404/410/unexpected 4xx) against vanity-import exfiltration
+  allowed_upstreams:
+    - "https://proxy.golang.org"
+    - "https://sum.golang.org"
+    - "https://registry.npmjs.org"
+    - "https://pypi.org"
+    - "https://files.pythonhosted.org"
+
+models:
+  aliases:
+    frontier: "anthropic/claude-opus-4-6"
+    standard: "anthropic/claude-sonnet-4-6"
+    fast: "anthropic/claude-haiku-4-5"
+    critic_alt: "openai/gpt-5.2"   # Optional: falls back to standard (same_family: true) in single-provider mode; auto cross-family Critic when a 2nd provider is configured
+    gemini_fast: "google/gemini-2.5-flash"
+  # Primary 4-bucket pricing calculator (USD per 1M tokens; direct APIs return tokens, not USD; reloadable via SIGHUP or pricing_file)
+  pricing_file: ""
+  pricing_usd_per_1m:
+    "anthropic/claude-opus-4-6":   { input: 15.00, output: 75.00, cache_read: 1.50, cache_write: 18.75 }
+    "anthropic/claude-sonnet-4-6": { input:  3.00, output: 15.00, cache_read: 0.30, cache_write:  3.75 }
+    "anthropic/claude-haiku-4-5":  { input:  0.80, output:  4.00, cache_read: 0.08, cache_write:  1.00 }
+    "openai/gpt-5.2":              { input:  2.50, output: 10.00, cache_read: 0.625, cache_write: 0.00 }
+    "google/gemini-2.5-flash":     { input:  0.15, output:  0.60, cache_read: 0.0375, cache_write: 0.00 }
+
+budgets:
+  global_max_cost_usd_per_day: 50.00
+  default_repo_max_cost_usd_per_day: 25.00
+  default_max_cost_usd_per_task:   # Risk-tiered defaults (high also covers frontier-routed/escalated tasks; clamped by daemon ceiling)
+    low: 2.00
+    medium: 5.00
+    high: 12.00
+  default_external_pr_max_cost_usd_per_day: 10.00
+  default_external_pr_max_reviews_per_hour: 10
+  reservation_ttl: "30m"           # Orphaned budget holds auto-expire if daemon crashes
+
+concurrency:
+  # Conservative workstation defaults (opt-in 2+ per repo when host RAM permits, verified by factoryd doctor)
+  max_active_containers: 2
+  per_repo_max_active: 1
+  # Canonical 8-lane concurrency caps (unified across factoryd.yaml, /factory.yml, River queues; llm_direct lanes do not consume container slots)
+  lanes:
+    writer: 1
+    reviewer: 2
+    pr_review: 1
+    critic: 2
+    intake: 1
+    revise: 1
+    ci_fix: 1
+    rebase: 1
+
+sandbox:
+  writer_runtime: "docker"         # docker (runc) | rootless | runsc
+  path_a_runtime: "runsc"          # gVisor (runsc) or rootless required for untrusted Path A public PRs (Task 6.3b)
+  allowed_image_prefixes:
+    - "ghcr.io/your-org/factory-sandbox-"
+  require_digest_pinning: true
+
+retention:
+  artifacts_ttl: "720h"            # 30 days
+  clones_ttl: "24h"
+  sessions_ttl: "168h"             # OpenCode session volumes (skips active_episode & needs_human_input)
+  river_jobs_ttl: "720h"
+  unused_cache_volumes_ttl: "168h"
+
+notifications:
+  webhooks: []                     # Optional ntfy / Slack / Discord (failed, needs_attention, 80% budget, paused)
+
+enrolled_repos:
+  - owner: "your-org"
+    name: "your-repo"
+    enabled: true
+    max_cost_usd_per_day: 25.00
+    active_poll_interval: "10s"    # Adaptive polling when tasks/PRs are active
+    idle_poll_interval: "45s"      # Idle repo polling interval

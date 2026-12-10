@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Architecture & Backlog Docs
+    url: https://github.com/EdenExperiments/agentic-software-factory/tree/main/docs/architecture
+    about: Review architecture specs and single-concern backlog rules before filing a Task or Feature.

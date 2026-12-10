@@ -1,0 +1,73 @@
+name: Factory Feature
+description: Multi-task feature specification decomposed into single-concern Factory Tasks
+title: "[Feature]: "
+labels: ["change:feat"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Label Requirements (`issue_contract`)
+        - Ensure **exactly one** `change:*` label is present (`change:feat`, `change:fix`, `change:chore`, `change:refactor`, `change:test`, or `change:docs`).
+        - Large features should be decomposed into single-concern Tasks (`1 Task = 1 focused PR`) linked via `blocked by`.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: High-level goal, user/system problem, and architectural context.
+      placeholder: Describe the feature goal and why it is needed.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope_owning_paths
+    attributes:
+      label: Scope & Owning Paths
+      description: List the `owning_paths` (packages, files, or globs) covered by this feature.
+      placeholder: |
+        - pkg/reviewengine/**
+        - internal/reviewservice/**
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance Criteria
+      description: Numbered end-to-end acceptance criteria (`AC-1..N`).
+      placeholder: |
+        - AC-1: ...
+        - AC-2: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification
+      description: Verification commands and integration/e2e checks required to accept the feature.
+      placeholder: |
+        go test -race ./...
+        make check
+    validations:
+      required: true
+
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of Scope
+      description: Explicitly list non-goals and deferred work.
+      placeholder: |
+        - Post-MVP items deferred to Slice 7+
+    validations:
+      required: true
+
+  - type: textarea
+    id: blocked_by
+    attributes:
+      label: Blocked By (Optional)
+      description: Optional native GitHub `blocked by` dependencies (e.g., `blocked by #12`).
+      placeholder: |
+        blocked by #12
+    validations:
+      required: false
