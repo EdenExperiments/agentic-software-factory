@@ -1,0 +1,167 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  skills-and-secrets:
+    name: Skills Sync & Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check skills sync
+        run: ./scripts/check-skills-sync.sh
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Secret scan
+        run: |
+          if [ -d "tools/secretscan" ]; then
+            go run ./tools/secretscan --all
+          else
+            echo "tools/secretscan not yet present; skipping."
+          fi
+
+  lint-and-arch:
+    name: Lint, Architecture, Deadcode & Vulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.1.6
+
+      - name: Run go-arch-lint
+        run: |
+          go install github.com/fe3dback/go-arch-lint@latest
+          go-arch-lint check --arch-file .arch-lint.yml
+
+      - name: Run deadcode
+        run: |
+          go install golang.org/x/tools/cmd/deadcode@latest
+          deadcode ./...
+
+      - name: Run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+  test:
+    name: Unit & Race Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests with race detector
+        run: go test -race -shuffle=on -count=2 ./...
+
+  mutation:
+    name: Tier-0 Mutation Testing (gremlins)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check Tier-0 pkg/ Go diff
+        id: pkg_diff
+        env:
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          if ! git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1; then
+            echo "has_diff=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "origin/$BASE_REF...HEAD" -- 'pkg/**/*.go' 'pkg/*.go' || true)
+          if [ -z "$changed" ]; then
+            echo "has_diff=false" >> "$GITHUB_OUTPUT"
+            echo "Zero Go diff under pkg/; skipping gremlins."
+          else
+            echo "has_diff=true" >> "$GITHUB_OUTPUT"
+            echo "Changed Tier-0 Go files:"
+            echo "$changed"
+          fi
+
+      - name: Run gremlins
+        if: steps.pkg_diff.outputs.has_diff == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          go install github.com/go-gremlins/gremlins/cmd/gremlins@latest
+          gremlins unleash --diff "origin/$BASE_REF" ./pkg/...
+
+  semgrep:
+    name: Offline Semgrep SAST
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Semgrep
+        run: python3 -m pip install --no-cache-dir semgrep
+
+      - name: Run Semgrep
+        run: semgrep --config .semgrep/rules.yml --metrics=off --error .
+
+  codeql:
+    name: CodeQL Analysis
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: go
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3

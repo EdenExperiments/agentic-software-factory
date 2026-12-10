@@ -1,0 +1,84 @@
+rules:
+  - id: go-non-constant-time-secret-comparison
+    languages: [go]
+    severity: ERROR
+    message: >-
+      Comparing secret, token, signature, or HMAC values with ==, !=, or bytes.Equal
+      leaks timing information. Use crypto/subtle.ConstantTimeCompare or hmac.Equal.
+    pattern-either:
+      - pattern: $A == $B
+      - pattern: $A != $B
+      - pattern: bytes.Equal($A, $B)
+    metavariable-regex:
+      metavariable: $A
+      regex: (?i).*(secret|token|signature|sig|hmac|digest|apikey|api_key|password|passwd).*
+
+  - id: go-exec-shell-interpolation
+    languages: [go]
+    severity: ERROR
+    message: >-
+      Avoid invoking a shell (sh/bash -c) with dynamic or interpolated commands in os/exec.
+      Pass the binary and argument slice directly to exec.CommandContext.
+    pattern-either:
+      - pattern: exec.Command("sh", "-c", $CMD, ...)
+      - pattern: exec.Command("bash", "-c", $CMD, ...)
+      - pattern: exec.Command("/bin/sh", "-c", $CMD, ...)
+      - pattern: exec.Command("/bin/bash", "-c", $CMD, ...)
+      - pattern: exec.CommandContext($CTX, "sh", "-c", $CMD, ...)
+      - pattern: exec.CommandContext($CTX, "bash", "-c", $CMD, ...)
+      - pattern: exec.CommandContext($CTX, "/bin/sh", "-c", $CMD, ...)
+      - pattern: exec.CommandContext($CTX, "/bin/bash", "-c", $CMD, ...)
+    pattern-not-inside: |
+      exec.Command(..., "...", ...)
+
+  - id: go-math-rand-in-security-context
+    languages: [go]
+    severity: ERROR
+    message: >-
+      Do not use math/rand or math/rand/v2 for security-sensitive values (tokens, secrets,
+      keys, nonces, passwords, IDs). Use crypto/rand instead.
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              import "math/rand"
+              ...
+          - pattern-inside: |
+              import "math/rand/v2"
+              ...
+      - pattern-inside: |
+          func $FUNC(...) ... {
+            ...
+          }
+      - pattern-either:
+          - pattern: rand.Read(...)
+          - pattern: rand.Intn(...)
+          - pattern: rand.IntN(...)
+          - pattern: rand.Uint64(...)
+          - pattern: rand.New(...)
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: (?i).*(token|secret|key|nonce|password|passwd|salt|auth|hmac|session|csrf).*
+
+  - id: go-http-listenandserve-no-timeouts
+    languages: [go]
+    severity: WARNING
+    message: >-
+      http.ListenAndServe and http.ListenAndServeTLS have no ReadHeaderTimeout, ReadTimeout,
+      or WriteTimeout, exposing the server to Slowloris DoS. Construct an explicit http.Server
+      with timeouts configured.
+    pattern-either:
+      - pattern: http.ListenAndServe($ADDR, $HANDLER)
+      - pattern: http.ListenAndServeTLS($ADDR, $CERT, $KEY, $HANDLER)
+
+  - id: go-hardened-git-flags-reminder
+    languages: [go]
+    severity: INFO
+    message: >-
+      Host git invocations must use hardened flags (-c core.hooksPath=/dev/null,
+      -c core.symlinks=false, -c core.fsmonitor=false, GIT_CONFIG_NOSYSTEM=1,
+      GIT_CONFIG_GLOBAL=/dev/null) and never run inside agent-writable .git directories.
+    pattern-either:
+      - pattern: exec.Command("git", ...)
+      - pattern: exec.CommandContext($CTX, "git", ...)
+    pattern-not: exec.Command("git", "-c", "core.hooksPath=/dev/null", ...)
+    pattern-not: exec.CommandContext($CTX, "git", "-c", "core.hooksPath=/dev/null", ...)

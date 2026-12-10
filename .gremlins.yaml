@@ -1,0 +1,9 @@
+unleash:
+  timeout-coefficient: 3
+  threshold:
+    efficacy: 75
+  exclude-files:
+    - "^internal/"
+    - "^cmd/"
+    - "^tools/"
+    - "_test\\.go$"

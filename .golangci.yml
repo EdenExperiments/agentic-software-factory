@@ -1,0 +1,317 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - depguard
+    - errcheck
+    - errorlint
+    - exhaustive
+    - forbidigo
+    - gocyclo
+    - gosec
+    - govet
+    - ineffassign
+    - staticcheck
+    - unparam
+    - unused
+
+  settings:
+    gocyclo:
+      min-complexity: 12
+
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^time\.Now$'
+          msg: "Tier-0 pure packages (pkg/**) must inject Clock instead of calling time.Now"
+        - pattern: '^math/rand(/v2)?\.'
+          msg: "Tier-0 pure packages (pkg/**) must inject IDGen/RNG instead of using math/rand"
+        - pattern: '^os\.'
+          msg: "Tier-0 pure packages (pkg/**) must not perform OS or filesystem I/O"
+
+    depguard:
+      rules:
+        tier0-pkg-io:
+          files:
+            - "pkg/**"
+            - "**/pkg/**"
+          deny:
+            - pkg: "database/sql"
+              desc: "Tier-0 pure packages must not import database/sql"
+            - pkg: "github.com/jackc/pgx*"
+              desc: "Tier-0 pure packages must not import pgx"
+            - pkg: "net/http"
+              desc: "Tier-0 pure packages must not import net/http"
+            - pkg: "os/exec"
+              desc: "Tier-0 pure packages must not import os/exec"
+            - pkg: "github.com/riverqueue/river*"
+              desc: "Tier-0 pure packages must not import River"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/**"
+              desc: "Tier-0 must not import Tier-1/Tier-2 internal packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/cmd/**"
+              desc: "Tier-0 must not import cmd packages"
+
+        tier0-pkg-purity-nontest:
+          files:
+            - "pkg/**"
+            - "**/pkg/**"
+            - "!$test"
+          deny:
+            - pkg: "os"
+              desc: "Tier-0 non-test files must not import os"
+            - pkg: "math/rand"
+              desc: "Tier-0 non-test files must not import math/rand"
+            - pkg: "math/rand/v2"
+              desc: "Tier-0 non-test files must not import math/rand/v2"
+
+        tier1-agentruntime:
+          files:
+            - "internal/agentruntime/**"
+            - "**/internal/agentruntime/**"
+          deny:
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/cmd/**"
+              desc: "Tier-1 must not import cmd/**"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory/**"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice/**"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress/**"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops/**"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/codeintel"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/codeintel/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/forge"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/forge/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/durable"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/durable/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+
+        tier1-codeintel:
+          files:
+            - "internal/codeintel/**"
+            - "**/internal/codeintel/**"
+          deny:
+            - pkg: "golang.org/x/tools/go/packages"
+              desc: "internal/codeintel must use pure go/parser + go/ast, never go/packages"
+            - pkg: "os/exec"
+              desc: "internal/codeintel must not invoke os/exec"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/cmd/**"
+              desc: "Tier-1 must not import cmd/**"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory/**"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice/**"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress/**"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops/**"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/forge"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/forge/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/durable"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/durable/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+
+        tier1-forge:
+          files:
+            - "internal/forge/**"
+            - "**/internal/forge/**"
+          deny:
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/cmd/**"
+              desc: "Tier-1 must not import cmd/**"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory/**"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice/**"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress/**"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops/**"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/codeintel"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/codeintel/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/durable"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/durable/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+
+        tier1-durable:
+          files:
+            - "internal/durable/**"
+            - "**/internal/durable/**"
+          deny:
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/cmd/**"
+              desc: "Tier-1 must not import cmd/**"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory/**"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice/**"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress/**"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops/**"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/codeintel"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/codeintel/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/forge"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/forge/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+
+        tier1-llmproxy:
+          files:
+            - "internal/llmproxy/**"
+            - "**/internal/llmproxy/**"
+          deny:
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/cmd/**"
+              desc: "Tier-1 must not import cmd/**"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory/**"
+              desc: "Tier-1 must not import Tier-2 internal/factory"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice/**"
+              desc: "Tier-1 must not import Tier-2 internal/reviewservice"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ingress/**"
+              desc: "Tier-1 must not import Tier-2 internal/ingress"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/ops/**"
+              desc: "Tier-1 must not import Tier-2 internal/ops"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/codeintel"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/codeintel/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/forge"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/forge/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/durable"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/durable/**"
+              desc: "Tier-1 packages must not directly import sibling Tier-1 packages"
+
+        tier2-factory:
+          files:
+            - "internal/factory/**"
+            - "**/internal/factory/**"
+          deny:
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
+              desc: "internal/factory must not import internal/reviewservice directly; use pkg/reviewengine.ReviewServicePort"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice/**"
+              desc: "internal/factory must not import internal/reviewservice directly; use pkg/reviewengine.ReviewServicePort"
+
+        tier2-reviewservice:
+          files:
+            - "internal/reviewservice/**"
+            - "**/internal/reviewservice/**"
+          deny:
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory"
+              desc: "internal/reviewservice must not import internal/factory directly"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory/**"
+              desc: "internal/reviewservice must not import internal/factory directly"
+
+        tier2-ops-ingress:
+          files:
+            - "internal/ops/**"
+            - "**/internal/ops/**"
+            - "internal/ingress/**"
+            - "**/internal/ingress/**"
+          deny:
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory"
+              desc: "internal/ops and internal/ingress must not import internal/factory directly"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/factory/**"
+              desc: "internal/ops and internal/ingress must not import internal/factory directly"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
+              desc: "internal/ops and internal/ingress must not import internal/reviewservice directly"
+            - pkg: "github.com/EdenExperiments/agentic-software-factory/internal/reviewservice/**"
+              desc: "internal/ops and internal/ingress must not import internal/reviewservice directly"
+
+  exclusions:
+    generated: lax
+    rules:
+      - path-except: '(^|/)pkg/.*\.go$'
+        linters:
+          - forbidigo
+      - path: '_test\.go$'
+        linters:
+          - forbidigo
