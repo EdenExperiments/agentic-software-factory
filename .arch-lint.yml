@@ -8,18 +8,24 @@ excludeFiles:
 allow:
   depOnAnyVendor: true
 
-# Future Slice 2+ components (pkg/reviewengine, pkg/agentspecs, internal/{agentruntime,codeintel,durable,llmproxy,factory,reviewservice,ops}, cmd/*)
+# Future Slice 2+ components (pkg/reviewengine, internal/{agentruntime,codeintel,factory,reviewservice,ops}, cmd/*)
 # are added here as those directories are created; .golangci.yml depguard enforces all future Tier 0/1/2 boundaries ahead of time.
 components:
   # Tier 0: Pure Domain (Zero I/O)
   pkg_core:
     in: pkg/core/**
+  pkg_agentspecs:
+    in: pkg/agentspecs/**
   pkg_secretclassifier:
     in: pkg/secretclassifier/**
 
   # Tier 1: Adapters, Extractors & Ports
+  internal_durable:
+    in: internal/durable/**
   internal_forge:
     in: internal/forge/**
+  internal_llmproxy:
+    in: internal/llmproxy/**
 
   # Tier 2: Services & Entrypoints
   internal_ingress:
@@ -35,11 +41,26 @@ deps:
     mayDependOn:
       - pkg_core
       - pkg_secretclassifier
+  pkg_agentspecs:
+    mayDependOn:
+      - pkg_agentspecs
+      - pkg_core
+      - pkg_secretclassifier
 
   # Tier 1 dependencies (Tier 0 only; sibling isolation enforced)
+  internal_durable:
+    mayDependOn:
+      - internal_durable
+      - pkg_core
+      - pkg_secretclassifier
   internal_forge:
     mayDependOn:
       - internal_forge
+      - pkg_core
+      - pkg_secretclassifier
+  internal_llmproxy:
+    mayDependOn:
+      - internal_llmproxy
       - pkg_core
       - pkg_secretclassifier
 
