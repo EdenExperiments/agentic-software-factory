@@ -47,10 +47,19 @@ rules:
           - pattern-inside: |
               import "math/rand/v2"
               ...
-      - pattern-inside: |
-          func $FUNC(...) ... {
-            ...
-          }
+      - pattern-either:
+          - pattern-inside: |
+              func $FUNC(...) {
+                ...
+              }
+          - pattern-inside: |
+              func $FUNC(...) $RET {
+                ...
+              }
+          - pattern-inside: |
+              func $FUNC(...) (...) {
+                ...
+              }
       - pattern-either:
           - pattern: rand.Read(...)
           - pattern: rand.Intn(...)
