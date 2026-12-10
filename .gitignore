@@ -1,0 +1,19 @@
+# Binaries & build artifacts
+bin/
+dist/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Local secrets & overrides
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+factoryd.local.yaml
+
+# OS junk
+.DS_Store
+Thumbs.db
