@@ -1,6 +1,6 @@
 # `factory-sandbox-go` Container Image
 
-Reproducible, non-root Go `1.27.4` sandbox image used by `factoryd` and `reviewctl` for:
+Reproducible, non-root Go `1.27.5` sandbox image used by `factoryd` and `reviewctl` for:
 
 - **Writer / Revise / CI-Fix / Rebase containers** (`opencode serve`, `factory-check`, `factory-exit-wrapper`).
 - **Tier-0 / Tier-0.5 `--network=none` verification containers** (`gofmt`, `go test -race`, `golangci-lint`, `go-arch-lint`, `deadcode`, `gremlins`, offline `semgrep`).
@@ -27,7 +27,7 @@ docker build -f images/sandbox-go/Dockerfile \
 
 | Arg | Default | Purpose |
 | --- | --- | --- |
-| `BASE_IMAGE` | `golang:1.27.4-bookworm@sha256:ce59b414...` | Digest-pinned Go 1.27.4 Debian Bookworm base image |
+| `BASE_IMAGE` | `golang:1.27.5-bookworm@sha256:d4287285...` | Digest-pinned Go 1.27.5 Debian Bookworm base image |
 | `OPENCODE_VERSION` | `v2.5.1` | OpenCode CLI version from `@opencode/cli-linux-{x64,arm64}` (SHA-512 SRI verified) |
 | `GOLANGCI_LINT_VERSION` | `v2.16.0` | `golangci-lint` v2 module version |
 | `GO_ARCH_LINT_VERSION` | `v1.19.3` | `go-arch-lint` module version |

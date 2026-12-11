@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
+ARG BASE_IMAGE=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 ARG GOLANGCI_LINT_VERSION=v2.16.0
 ARG GO_ARCH_LINT_VERSION=v1.19.3
 ARG DEADCODE_VERSION=v0.54.0
@@ -50,7 +50,7 @@ ARG UID
 ARG GID
 
 LABEL org.opencontainers.image.title="factory-sandbox-go" \
-      org.opencontainers.image.description="Reproducible non-root Go 1.27.4 sandbox image with OpenCode, Tier-0/0.5 linters, and offline Semgrep rules" \
+      org.opencontainers.image.description="Reproducible non-root Go 1.27.5 sandbox image with OpenCode, Tier-0/0.5 linters, and offline Semgrep rules" \
       org.opencontainers.image.source="https://github.com/EdenExperiments/agentic-software-factory"
 
 RUN apt-get update && \
