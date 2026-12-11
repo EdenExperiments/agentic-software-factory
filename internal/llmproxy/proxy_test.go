@@ -1118,3 +1118,139 @@ func TestDualBridgeProxyPerRunConcurrencyLimit(t *testing.T) {
 		t.Fatalf("second concurrent request = (%d, %s), want 403 concurrency_limit_exceeded", secondCode, string(secondBody))
 	}
 }
+
+func TestDualBridgeProxyCoalescedSSEAndSplitPartialOverrun(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ext, err := metering.NewStreamExtractor(metering.ProviderAnthropic, metering.EndpointAnthropicMessages)
+	if err != nil {
+		t.Fatalf("NewStreamExtractor: %v", err)
+	}
+	mon := newStreamBudgetMonitor(
+		metering.ProviderAnthropic,
+		metering.EndpointAnthropicMessages,
+		"anthropic/claude-opus-4-6",
+		testPricingTable(t),
+		0,
+		0,
+		0,
+		1003,
+	)
+	var overrunCalls int
+	tee := &teeResponseWriter{
+		dst:       rec,
+		provider:  metering.ProviderAnthropic,
+		extractor: ext,
+		monitor:   mon,
+		onOverrun: func(string) { overrunCalls++ },
+	}
+	tee.Header().Set("Content-Type", "text/event-stream")
+	tee.Header().Set("Content-Length", "9999")
+	tee.WriteHeader(http.StatusOK)
+
+	if rec.Header().Get("Content-Length") != "" {
+		t.Fatalf("expected Content-Length stripped on 2xx SSE response, got %q", rec.Header().Get("Content-Length"))
+	}
+
+	// Single Write containing message_start (1000) + delta 1 (8 bytes = 2 tok <= 1003) + delta 2 (16 bytes -> 6 tok > 1003).
+	coalesced := strings.Join([]string{
+		"event: message_start",
+		`data: {"type":"message_start","message":{"model":"claude-opus-4-6","usage":{"input_tokens":1000,"output_tokens":1}}}`,
+		"",
+		"event: content_block_delta",
+		`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"12345678"}}`,
+		"",
+		"event: content_block_delta",
+		`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"1234567890123456"}}`,
+		"",
+		"",
+	}, "\n")
+
+	if _, writeErr := tee.Write([]byte(coalesced)); !errors.Is(writeErr, errStreamAborted) {
+		t.Fatalf("expected errStreamAborted, got %v", writeErr)
+	}
+	if overrunCalls != 1 {
+		t.Fatalf("expected 1 onOverrun call, got %d", overrunCalls)
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, "12345678") {
+		t.Fatalf("expected non-overrunning first delta forwarded, got %q", out)
+	}
+	if strings.Contains(out, "1234567890123456") {
+		t.Fatalf("overrunning second delta must not be forwarded downstream, got %q", out)
+	}
+	if !strings.Contains(out, "event: error") || !strings.Contains(out, "budget_exhausted") {
+		t.Fatalf("expected SSE error event, got %q", out)
+	}
+	res := ext.Finalize(true)
+	assertUsageCounts(t, res.Normalized, core.LLMUsage{InputTokens: 1000, OutputTokens: 6})
+
+	// Also verify split partial event followed by blank-line overrun maintains SSE boundary separation.
+	rec2 := httptest.NewRecorder()
+	ext2, _ := metering.NewStreamExtractor(metering.ProviderAnthropic, metering.EndpointAnthropicMessages)
+	mon2 := newStreamBudgetMonitor(metering.ProviderAnthropic, metering.EndpointAnthropicMessages, "anthropic/claude-opus-4-6", testPricingTable(t), 0, 0, 0, 1001)
+	tee2 := &teeResponseWriter{dst: rec2, provider: metering.ProviderAnthropic, extractor: ext2, monitor: mon2}
+	tee2.Header().Set("Content-Type", "text/event-stream")
+	tee2.WriteHeader(http.StatusOK)
+
+	_, _ = tee2.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":1}}}\n\n"))
+	_, _ = tee2.Write([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"12345678\"}}\n"))
+	if _, err := tee2.Write([]byte("\n")); !errors.Is(err, errStreamAborted) {
+		t.Fatalf("expected errStreamAborted on split closing newline, got %v", err)
+	}
+	if !strings.Contains(rec2.Body.String(), "\n\nevent: error\n") {
+		t.Fatalf("expected clean blank line separator before error event, got %q", rec2.Body.String())
+	}
+}
+
+func TestDualBridgeProxyExplicitContentLengthRecordedBeforeClientEOF(t *testing.T) {
+	ssePayload := strings.Join([]string{
+		"event: message_start",
+		`data: {"type":"message_start","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100000,"output_tokens":1}}}`,
+		"",
+		"event: message_delta",
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20000}}`,
+		"",
+		"",
+	}, "\n")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(ssePayload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, ssePayload)
+	}))
+	defer upstream.Close()
+
+	budget := &fakeBudgetPort{canReserve: true}
+	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
+		Providers: map[metering.Provider]ProviderUpstreamConfig{
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
+		},
+		Pricing: testPricingTable(t),
+		Budget:  budget,
+	})
+	if err != nil {
+		t.Fatalf("NewDualBridgeProxy: %v", err)
+	}
+	srv := httptest.NewServer(proxy.WriterHandler())
+	defer srv.Close()
+
+	cred, _ := proxy.Registry().Register(RunSpec{
+		RunID: "cl-sync-run", ReservationID: "res-cl-sync", ClaimEpoch: 1,
+		Provider: metering.ProviderAnthropic, Models: []string{"anthropic/claude-opus-4-6"}, Bridge: BridgeWriter,
+	})
+
+	for i := range 10 {
+		code, _ := doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": cred}, `{"model":"claude-opus-4-6","stream":true}`)
+		if code != http.StatusOK {
+			t.Fatalf("iter %d status = %d", i, code)
+		}
+		meta, _ := proxy.Registry().Get("cl-sync-run")
+		if len(meta.UsageRecords) != i+1 {
+			t.Fatalf("iter %d: expected %d UsageRecords immediately upon client EOF, got %d", i, i+1, len(meta.UsageRecords))
+		}
+	}
+	settled, _, _ := budget.snapshotSettled()
+	if len(settled) != 10 {
+		t.Fatalf("expected 10 settlements immediately upon client EOF, got %d", len(settled))
+	}
+}

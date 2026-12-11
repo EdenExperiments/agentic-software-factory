@@ -150,7 +150,11 @@ func verifyCacheVolumeReleaseExpiry(
 		t.Fatalf("immediate prune after release = (%d, %v), want (0, nil)", pruned, err)
 	}
 
-	clk.Advance(169 * time.Hour)
+	clk.Advance(100 * time.Hour)
+	if err := pruner.Touch("vol-fresh"); err != nil {
+		t.Fatalf("Touch vol-fresh: %v", err)
+	}
+	clk.Advance(69 * time.Hour)
 	pruned, err = pruner.PruneUnusedVolumes(ctx, 168*time.Hour)
 	if err != nil {
 		t.Fatalf("prune after expiry: %v", err)
@@ -159,6 +163,7 @@ func verifyCacheVolumeReleaseExpiry(
 		t.Fatalf("expected 1 pruned volume after expiry, got %d", pruned)
 	}
 	assertDirExists(t, filepath.Join(root, "vol-pinned"), false)
+	assertDirExists(t, filepath.Join(root, "vol-fresh"), true)
 }
 
 func TestFSCacheVolumePrunerConcurrentReadersAndGC(t *testing.T) {

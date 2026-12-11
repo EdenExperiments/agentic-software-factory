@@ -705,6 +705,13 @@ func (p *DualBridgeProxy) buildReverseProxy(
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			rewriteUpstreamRequest(pr, route, upstream, body)
 		},
+		ModifyResponse: func(res *http.Response) error {
+			if res.StatusCode >= 200 && res.StatusCode < 300 {
+				res.Header.Del("Content-Length")
+				res.ContentLength = -1
+			}
+			return nil
+		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
 			if teeW.wroteHeader {
 				return

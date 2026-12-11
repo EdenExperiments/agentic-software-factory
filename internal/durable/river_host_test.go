@@ -383,3 +383,88 @@ func verifyReviewSchemaHost(ctx context.Context, t *testing.T) {
 
 	awaitChanValue(t, "review schema job", seenPR, int64(88))
 }
+
+func TestRiverHostPreservesOldFinalizedJobsByDefault(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	factoryPool := openTestFactoryPool(t)
+	clearSchemaRiverJobs(ctx, t, factoryPool, durable.SchemaFactory)
+
+	if _, err := durable.NewRiverHost(factoryPool, durable.RiverHostConfig{
+		CompletedJobRetentionPeriod: -2 * time.Second,
+	}); err == nil {
+		t.Fatal("expected error for invalid CompletedJobRetentionPeriod < -1")
+	}
+
+	oldFinalized := time.Now().UTC().Add(-800 * time.Hour)
+	var oldCompletedID, oldCancelledID, oldDiscardedID int64
+	for _, tc := range []struct {
+		state string
+		dst   *int64
+	}{
+		{state: "completed", dst: &oldCompletedID},
+		{state: "cancelled", dst: &oldCancelledID},
+		{state: "discarded", dst: &oldDiscardedID},
+	} {
+		if err := factoryPool.QueryRow(ctx, `
+			INSERT INTO factory.river_job (kind, args, state, max_attempts, queue, finalized_at, created_at, scheduled_at)
+			VALUES ('durable_periodic_sweep_job', '{"tag":"old"}'::jsonb, $1, 3, $2, $3, $3, $3)
+			RETURNING id
+		`, tc.state, durable.QueueIntake, oldFinalized).Scan(tc.dst); err != nil {
+			t.Fatalf("insert old %s job: %v", tc.state, err)
+		}
+	}
+
+	seenPeriodic := make(chan string, 2)
+	workers := river.NewWorkers()
+	river.AddWorker(workers, &periodicSweepWorker{seen: seenPeriodic})
+	startupJob := river.NewPeriodicJob(
+		river.PeriodicInterval(time.Hour),
+		func() (river.JobArgs, *river.InsertOpts) {
+			return periodicSweepArgs{Tag: "cleaner-check"}, &river.InsertOpts{Queue: durable.QueueIntake}
+		},
+		&river.PeriodicJobOpts{ID: uniqueID("cleaner-check"), RunOnStart: true},
+	)
+
+	host, err := durable.NewRiverHost(factoryPool, durable.RiverHostConfig{
+		Schema:            durable.SchemaFactory,
+		Workers:           workers,
+		PeriodicJobs:      []*river.PeriodicJob{startupJob},
+		FetchCooldown:     10 * time.Millisecond,
+		FetchPollInterval: 30 * time.Millisecond,
+		TestOnly:          true,
+	})
+	if err != nil {
+		t.Fatalf("NewRiverHost: %v", err)
+	}
+	if err := host.Start(ctx); err != nil {
+		t.Fatalf("RiverHost.Start: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = host.StopAndDrain(stopCtx)
+	}()
+
+	awaitChanValue(t, "periodic job", seenPeriodic, "cleaner-check")
+	// Allow River maintenance services to run an initial tick after startup.
+	time.Sleep(150 * time.Millisecond)
+
+	for _, tc := range []struct {
+		label string
+		id    int64
+	}{
+		{label: "completed", id: oldCompletedID},
+		{label: "cancelled", id: oldCancelledID},
+		{label: "discarded", id: oldDiscardedID},
+	} {
+		var exists bool
+		if err := factoryPool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM factory.river_job WHERE id = $1)`, tc.id).Scan(&exists); err != nil {
+			t.Fatalf("check %s job existence: %v", tc.label, err)
+		}
+		if !exists {
+			t.Fatalf("expected old %s job (id=%d) to be preserved by RiverHost when built-in JobCleaner is disabled", tc.label, tc.id)
+		}
+	}
+}

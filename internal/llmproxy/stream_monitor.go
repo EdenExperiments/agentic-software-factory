@@ -23,14 +23,16 @@ type teeResponseWriter struct {
 	maxJSONBytes int64
 	onOverrun    func(code string)
 
-	statusCode   int
-	wroteHeader  bool
-	isSSE        bool
-	jsonBuf      bytes.Buffer
-	aborted      atomic.Bool
-	errorEmitted bool
-	abortCode    string
-	abortMsg     string
+	statusCode      int
+	wroteHeader     bool
+	isSSE           bool
+	inPartialEvent  bool
+	lastWrittenByte byte
+	jsonBuf         bytes.Buffer
+	aborted         atomic.Bool
+	errorEmitted    bool
+	abortCode       string
+	abortMsg        string
 }
 
 func (w *teeResponseWriter) Header() http.Header {
@@ -43,8 +45,11 @@ func (w *teeResponseWriter) WriteHeader(code int) {
 	}
 	w.statusCode = code
 	w.wroteHeader = true
-	if code >= 200 && code < 300 && isEventStreamHeader(w.dst.Header().Get("Content-Type")) {
-		w.isSSE = true
+	if code >= 200 && code < 300 {
+		w.dst.Header().Del("Content-Length")
+		if isEventStreamHeader(w.dst.Header().Get("Content-Type")) {
+			w.isSSE = true
+		}
 	}
 	w.dst.WriteHeader(code)
 }
@@ -66,23 +71,73 @@ func (w *teeResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *teeResponseWriter) writeSSEChunk(p []byte) (int, error) {
+	if !w.monitor.hasBudgetLimit() {
+		return w.writeUncheckedSSEChunk(p)
+	}
+	return w.writeMonitoredSSEChunk(p)
+}
+
+func (w *teeResponseWriter) writeUncheckedSSEChunk(p []byte) (int, error) {
 	if w.extractor != nil {
 		_, _ = w.extractor.Write(p)
 	}
 	if w.monitor != nil {
 		w.monitor.feed(p)
-		if over, code, msg := w.monitor.checkOverrun(); over {
-			w.aborted.Store(true)
-			w.abortCode = code
-			w.abortMsg = msg
-			w.emitSSEErrorLocked(code, msg)
-			if w.onOverrun != nil {
-				w.onOverrun(code)
-			}
-			return 0, errStreamAborted
-		}
 	}
-	return w.dst.Write(p)
+	return w.forwardSSEBytes(p)
+}
+
+func (w *teeResponseWriter) writeMonitoredSSEChunk(p []byte) (int, error) {
+	segStart := 0
+	for i, b := range p {
+		if !w.monitor.feedByte(b) {
+			continue
+		}
+		seg := p[segStart : i+1]
+		if w.extractor != nil {
+			_, _ = w.extractor.Write(seg)
+		}
+		if over, code, msg := w.monitor.checkOverrun(); over {
+			w.abortWithError(code, msg)
+			return segStart, errStreamAborted
+		}
+		if _, err := w.forwardSSEBytes(seg); err != nil {
+			return segStart, err
+		}
+		w.inPartialEvent = false
+		segStart = i + 1
+	}
+	if segStart < len(p) {
+		rem := p[segStart:]
+		if w.extractor != nil {
+			_, _ = w.extractor.Write(rem)
+		}
+		n, err := w.forwardSSEBytes(rem)
+		w.inPartialEvent = w.monitor.inEvent()
+		return segStart + n, err
+	}
+	return len(p), nil
+}
+
+func (w *teeResponseWriter) forwardSSEBytes(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.lastWrittenByte = p[n-1]
+	}
+	return n, err
+}
+
+func (w *teeResponseWriter) abortWithError(code, msg string) {
+	w.aborted.Store(true)
+	w.abortCode = code
+	w.abortMsg = msg
+	w.emitSSEErrorLocked(code, msg)
+	if w.onOverrun != nil {
+		w.onOverrun(code)
+	}
 }
 
 func (w *teeResponseWriter) appendJSONChunk(p []byte) {
@@ -131,6 +186,14 @@ func (w *teeResponseWriter) emitSSEErrorLocked(code, msg string) {
 		return
 	}
 	w.errorEmitted = true
+	if w.inPartialEvent {
+		if w.lastWrittenByte != '\n' {
+			_, _ = w.dst.Write([]byte("\n\n"))
+		} else {
+			_, _ = w.dst.Write([]byte("\n"))
+		}
+		w.inPartialEvent = false
+	}
 	_, _ = w.dst.Write(formatSSEError(w.provider, code, msg))
 	if fl, ok := w.dst.(http.Flusher); ok {
 		fl.Flush()
@@ -232,28 +295,40 @@ func newStreamBudgetMonitor(
 	}
 }
 
+func (m *streamBudgetMonitor) hasBudgetLimit() bool {
+	return m != nil && (m.maxCostUSD > 0 || m.maxTokens > 0)
+}
+
+func (m *streamBudgetMonitor) inEvent() bool {
+	return m != nil && (len(m.lineBuf) > 0 || len(m.dataLines) > 0 || m.eventType != "")
+}
+
 func (m *streamBudgetMonitor) feed(chunk []byte) {
 	for _, b := range chunk {
-		if m.pendingCR {
-			m.pendingCR = false
-			if b == '\n' {
-				continue
-			}
-		}
-		if b == '\r' || b == '\n' {
-			if b == '\r' {
-				m.pendingCR = true
-			}
-			line := string(m.lineBuf)
-			m.lineBuf = m.lineBuf[:0]
-			m.consumeLine(line)
-			continue
-		}
-		m.lineBuf = append(m.lineBuf, b)
+		m.feedByte(b)
 	}
 }
 
-func (m *streamBudgetMonitor) consumeLine(line string) {
+func (m *streamBudgetMonitor) feedByte(b byte) bool {
+	if m.pendingCR {
+		m.pendingCR = false
+		if b == '\n' {
+			return false
+		}
+	}
+	if b == '\r' || b == '\n' {
+		if b == '\r' {
+			m.pendingCR = true
+		}
+		line := string(m.lineBuf)
+		m.lineBuf = m.lineBuf[:0]
+		return m.consumeLine(line)
+	}
+	m.lineBuf = append(m.lineBuf, b)
+	return false
+}
+
+func (m *streamBudgetMonitor) consumeLine(line string) bool {
 	if line == "" {
 		if len(m.dataLines) > 0 {
 			payload := strings.Join(m.dataLines, "\n")
@@ -261,13 +336,13 @@ func (m *streamBudgetMonitor) consumeLine(line string) {
 			m.dataLines = nil
 			m.eventType = ""
 			m.handleEvent(evType, payload)
-		} else {
-			m.eventType = ""
+			return true
 		}
-		return
+		m.eventType = ""
+		return false
 	}
 	if strings.HasPrefix(line, ":") {
-		return
+		return false
 	}
 	field, val, hasColon := strings.Cut(line, ":")
 	if hasColon && strings.HasPrefix(val, " ") {
@@ -279,6 +354,7 @@ func (m *streamBudgetMonitor) consumeLine(line string) {
 	case "data":
 		m.dataLines = append(m.dataLines, val)
 	}
+	return false
 }
 
 func (m *streamBudgetMonitor) handleEvent(eventType, data string) {

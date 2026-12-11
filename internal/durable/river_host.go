@@ -40,6 +40,17 @@ type RiverHostConfig struct {
 	FetchPollInterval time.Duration
 	// JobTimeout overrides River's default per-job timeout.
 	JobTimeout time.Duration
+	// CompletedJobRetentionPeriod overrides River's built-in completed job cleaner
+	// horizon. Zero defaults to -1 (disabled) because archive.RetentionGC
+	// (PostgresRiverJobPruner) is the single owner of retention.river_jobs_ttl (720h)
+	// per docs/architecture/durable-runtime-and-forge.md §3.
+	CompletedJobRetentionPeriod time.Duration
+	// CancelledJobRetentionPeriod overrides River's built-in cancelled job cleaner
+	// horizon. Zero defaults to -1 (disabled); see CompletedJobRetentionPeriod.
+	CancelledJobRetentionPeriod time.Duration
+	// DiscardedJobRetentionPeriod overrides River's built-in discarded job cleaner
+	// horizon. Zero defaults to -1 (disabled); see CompletedJobRetentionPeriod.
+	DiscardedJobRetentionPeriod time.Duration
 	// Logger configures River's structured logger.
 	Logger *slog.Logger
 	// TestOnly disables production jitter/stagger for fast deterministic tests.
@@ -75,15 +86,21 @@ func NewRiverHost(pool *pgxpool.Pool, cfg RiverHostConfig) (*RiverHost, error) {
 		return nil, errors.New("periodic jobs require Workers configured and InsertOnly disabled")
 	}
 
+	// Default River's built-in JobCleaner horizons to -1 (disabled) so
+	// archive.RetentionGC (PostgresRiverJobPruner) remains the single owner of
+	// retention.river_jobs_ttl (720h) rather than River's 24h/7d defaults.
 	riverCfg := &river.Config{
-		Schema:            schema,
-		Logger:            cfg.Logger,
-		SoftStopTimeout:   cfg.SoftStopTimeout,
-		FetchCooldown:     cfg.FetchCooldown,
-		FetchPollInterval: cfg.FetchPollInterval,
-		JobTimeout:        cfg.JobTimeout,
-		TestOnly:          cfg.TestOnly,
-		Workers:           cfg.Workers,
+		Schema:                      schema,
+		Logger:                      cfg.Logger,
+		SoftStopTimeout:             cfg.SoftStopTimeout,
+		FetchCooldown:               cfg.FetchCooldown,
+		FetchPollInterval:           cfg.FetchPollInterval,
+		JobTimeout:                  cfg.JobTimeout,
+		CompletedJobRetentionPeriod: defaultJobRetentionPeriod(cfg.CompletedJobRetentionPeriod),
+		CancelledJobRetentionPeriod: defaultJobRetentionPeriod(cfg.CancelledJobRetentionPeriod),
+		DiscardedJobRetentionPeriod: defaultJobRetentionPeriod(cfg.DiscardedJobRetentionPeriod),
+		TestOnly:                    cfg.TestOnly,
+		Workers:                     cfg.Workers,
 	}
 	if canWork {
 		riverCfg.Queues = AllQueueConfigs(cfg.Concurrency)
@@ -199,4 +216,11 @@ func (h *RiverHost) RegisterPeriodicJob(job *river.PeriodicJob) (rivertype.Perio
 		return 0, fmt.Errorf("register periodic job: %w", err)
 	}
 	return handle, nil
+}
+
+func defaultJobRetentionPeriod(d time.Duration) time.Duration {
+	if d == 0 {
+		return -1
+	}
+	return d
 }

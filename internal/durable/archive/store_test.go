@@ -79,6 +79,11 @@ func verifyStoreCRUD(ctx context.Context, t *testing.T, store *archive.FSArtifac
 		t.Fatalf("ListArtifacts = %v, want %v", listed, wantList)
 	}
 
+	writeMust(ctx, t, store, "org/other-repo", "run-1", "manifest.json", []byte(`{"repo":"other"}`))
+	if other := string(readMust(ctx, t, store, "org/other-repo", "run-1", "manifest.json")); other != `{"repo":"other"}` {
+		t.Fatalf("other-repo ReadArtifact = %q, want other JSON", other)
+	}
+
 	if _, err := store.ReadArtifact(ctx, "org/repo", "run-1", "logs"); err == nil {
 		t.Fatal("expected error reading directory as artifact")
 	}
