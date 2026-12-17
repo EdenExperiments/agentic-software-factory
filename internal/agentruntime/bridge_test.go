@@ -102,37 +102,7 @@ func TestBridgeReconciler_CreatesBothIsolatedBridgesAndVerifies(t *testing.T) {
 
 	var mu sync.Mutex
 	networks := map[string][]byte{}
-
-	runner := &fakeDockerCommandRunner{
-		handler: func(_ context.Context, _ string, args []string) ([]byte, error) {
-			if len(args) > 0 && args[0] == "info" {
-				return nativeLinuxDockerInfoJSON("overlay2", "extfs"), nil
-			}
-			if len(args) >= 2 && args[0] == "network" && args[1] == "inspect" {
-				netName := args[len(args)-1]
-				mu.Lock()
-				raw, ok := networks[netName]
-				mu.Unlock()
-				if !ok {
-					return nil, errors.New("Error response from daemon: network " + netName + " not found")
-				}
-				return raw, nil
-			}
-			if len(args) >= 2 && args[0] == "network" && args[1] == "create" {
-				netName := args[len(args)-1]
-				subnet := flagValueAfter(args, "--subnet")
-				gateway := flagValueAfter(args, "--gateway")
-				iccVal := strings.TrimPrefix(flagValueAfter(args, "--opt"), DockerICCDisableOption+"=")
-				internal := slices.Contains(args, "--internal")
-				driver := flagValueAfter(args, "--driver")
-				mu.Lock()
-				networks[netName] = bridgeInspectJSON(netName, "id-"+netName, driver, internal, iccVal, subnet, gateway, nil)
-				mu.Unlock()
-				return []byte("id-" + netName), nil
-			}
-			return nil, errors.New("unexpected command")
-		},
-	}
+	runner := newTestBridgeProvisionRunner(&mu, networks)
 
 	reconciler, err := NewBridgeReconciler(runner, DefaultBridgeConfig())
 	if err != nil {
@@ -144,40 +114,86 @@ func TestBridgeReconciler_CreatesBothIsolatedBridgesAndVerifies(t *testing.T) {
 		t.Fatalf("Reconcile failed: %v", err)
 	}
 
-	if res.Writer.Action != BridgeActionCreated || !res.Writer.Internal || !res.Writer.ICCDisabled {
-		t.Fatalf("unexpected writer bridge state: %+v", res.Writer)
-	}
-	if res.Writer.Subnet != DefaultWriterSubnet || res.Writer.Gateway != DefaultWriterGateway {
-		t.Fatalf("unexpected writer IPAM: %+v", res.Writer)
-	}
-	if res.Untrusted.Action != BridgeActionCreated || !res.Untrusted.Internal || !res.Untrusted.ICCDisabled {
-		t.Fatalf("unexpected untrusted bridge state: %+v", res.Untrusted)
-	}
-	if res.Untrusted.Subnet != DefaultUntrustedSubnet || res.Untrusted.Gateway != DefaultUntrustedGateway {
-		t.Fatalf("unexpected untrusted IPAM: %+v", res.Untrusted)
-	}
+	assertCreatedBridgeState(t, "writer", res.Writer, DefaultWriterSubnet, DefaultWriterGateway)
+	assertCreatedBridgeState(t, "untrusted", res.Untrusted, DefaultUntrustedSubnet, DefaultUntrustedGateway)
 	if res.Host.SupportsStorageQuota {
 		t.Fatal("expected SupportsStorageQuota=false on extfs")
 	}
 
-	// Verify exact create flags for both bridges.
+	assertBridgeCreateCallFlags(t, runner.Calls())
+}
+
+func newTestBridgeProvisionRunner(mu *sync.Mutex, networks map[string][]byte) *fakeDockerCommandRunner {
+	return &fakeDockerCommandRunner{
+		handler: func(_ context.Context, _ string, args []string) ([]byte, error) {
+			switch {
+			case len(args) > 0 && args[0] == "info":
+				return nativeLinuxDockerInfoJSON("overlay2", "extfs"), nil
+			case len(args) >= 2 && args[0] == "network" && args[1] == "inspect":
+				return fakeInspectBridge(mu, networks, args[len(args)-1])
+			case len(args) >= 2 && args[0] == "network" && args[1] == "create":
+				netName := args[len(args)-1]
+				iccVal := strings.TrimPrefix(flagValueAfter(args, "--opt"), DockerICCDisableOption+"=")
+				mu.Lock()
+				networks[netName] = bridgeInspectJSON(
+					netName, "id-"+netName, flagValueAfter(args, "--driver"),
+					slices.Contains(args, "--internal"), iccVal,
+					flagValueAfter(args, "--subnet"), flagValueAfter(args, "--gateway"), nil,
+				)
+				mu.Unlock()
+				return []byte("id-" + netName), nil
+			default:
+				return nil, errors.New("unexpected command")
+			}
+		},
+	}
+}
+
+func fakeInspectBridge(mu *sync.Mutex, networks map[string][]byte, netName string) ([]byte, error) {
+	mu.Lock()
+	raw, ok := networks[netName]
+	mu.Unlock()
+	if !ok {
+		return nil, errors.New("Error response from daemon: network " + netName + " not found")
+	}
+	return raw, nil
+}
+
+func assertCreatedBridgeState(t *testing.T, label string, state BridgeState, wantSubnet, wantGateway string) {
+	t.Helper()
+	if state.Action != BridgeActionCreated || !state.Internal || !state.ICCDisabled {
+		t.Fatalf("unexpected %s bridge state: %+v", label, state)
+	}
+	if state.Subnet != wantSubnet || state.Gateway != wantGateway {
+		t.Fatalf("unexpected %s IPAM: %+v", label, state)
+	}
+}
+
+func assertBridgeCreateCallFlags(t *testing.T, calls []recordedDockerCall) {
+	t.Helper()
 	createCalls := 0
-	for _, call := range runner.Calls() {
-		if len(call.Args) >= 2 && call.Args[0] == "network" && call.Args[1] == "create" {
-			createCalls++
-			if !slices.Contains(call.Args, "--internal") {
-				t.Fatalf("expected --internal flag in %v", call.Args)
-			}
-			if flagValueAfter(call.Args, "--driver") != "bridge" {
-				t.Fatalf("expected --driver bridge in %v", call.Args)
-			}
-			if flagValueAfter(call.Args, "--opt") != DockerICCDisableOption+"=false" {
-				t.Fatalf("expected enable_icc=false opt in %v", call.Args)
-			}
+	for _, call := range calls {
+		if len(call.Args) < 2 || call.Args[0] != "network" || call.Args[1] != "create" {
+			continue
 		}
+		createCalls++
+		assertCreateFlagValues(t, call.Args)
 	}
 	if createCalls != 2 {
 		t.Fatalf("expected 2 network create calls, got %d", createCalls)
+	}
+}
+
+func assertCreateFlagValues(t *testing.T, args []string) {
+	t.Helper()
+	if !slices.Contains(args, "--internal") {
+		t.Fatalf("expected --internal flag in %v", args)
+	}
+	if flagValueAfter(args, "--driver") != "bridge" {
+		t.Fatalf("expected --driver bridge in %v", args)
+	}
+	if flagValueAfter(args, "--opt") != DockerICCDisableOption+"=false" {
+		t.Fatalf("expected enable_icc=false opt in %v", args)
 	}
 }
 
@@ -195,41 +211,7 @@ func TestBridgeReconciler_IdempotentUnchangedAndDriftReconciliation(t *testing.T
 			DefaultUntrustedBridgeName, "u-old", "bridge", false, "true", DefaultUntrustedSubnet, DefaultUntrustedGateway, nil,
 		),
 	}
-
-	runner := &fakeDockerCommandRunner{
-		handler: func(_ context.Context, _ string, args []string) ([]byte, error) {
-			switch {
-			case len(args) > 0 && args[0] == "info":
-				return nativeLinuxDockerInfoJSON("overlay2", "extfs"), nil
-			case len(args) >= 2 && args[0] == "network" && args[1] == "inspect":
-				netName := args[len(args)-1]
-				mu.Lock()
-				raw, ok := networks[netName]
-				mu.Unlock()
-				if !ok {
-					return nil, errors.New("No such network: " + netName)
-				}
-				return raw, nil
-			case len(args) >= 2 && args[0] == "network" && args[1] == "rm":
-				netName := args[len(args)-1]
-				mu.Lock()
-				delete(networks, netName)
-				mu.Unlock()
-				return []byte(netName), nil
-			case len(args) >= 2 && args[0] == "network" && args[1] == "create":
-				netName := args[len(args)-1]
-				mu.Lock()
-				networks[netName] = bridgeInspectJSON(
-					netName, "new-"+netName, "bridge", true, "false",
-					flagValueAfter(args, "--subnet"), flagValueAfter(args, "--gateway"), nil,
-				)
-				mu.Unlock()
-				return []byte("new-" + netName), nil
-			default:
-				return nil, errors.New("unexpected command")
-			}
-		},
-	}
+	runner := newTestDriftBridgeRunner(&mu, networks)
 
 	reconciler, err := NewBridgeReconciler(runner, DefaultBridgeConfig())
 	if err != nil {
@@ -257,6 +239,36 @@ func TestBridgeReconciler_IdempotentUnchangedAndDriftReconciliation(t *testing.T
 	_, err = reconciler.Reconcile(context.Background())
 	if err == nil || workflow.ClassifyError(err) != workflow.ErrorClassTerminalPolicy {
 		t.Fatalf("expected terminal_policy error when drifted bridge has attached containers, got %v", err)
+	}
+}
+
+func newTestDriftBridgeRunner(mu *sync.Mutex, networks map[string][]byte) *fakeDockerCommandRunner {
+	return &fakeDockerCommandRunner{
+		handler: func(_ context.Context, _ string, args []string) ([]byte, error) {
+			switch {
+			case len(args) > 0 && args[0] == "info":
+				return nativeLinuxDockerInfoJSON("overlay2", "extfs"), nil
+			case len(args) >= 2 && args[0] == "network" && args[1] == "inspect":
+				return fakeInspectBridge(mu, networks, args[len(args)-1])
+			case len(args) >= 2 && args[0] == "network" && args[1] == "rm":
+				netName := args[len(args)-1]
+				mu.Lock()
+				delete(networks, netName)
+				mu.Unlock()
+				return []byte(netName), nil
+			case len(args) >= 2 && args[0] == "network" && args[1] == "create":
+				netName := args[len(args)-1]
+				mu.Lock()
+				networks[netName] = bridgeInspectJSON(
+					netName, "new-"+netName, "bridge", true, "false",
+					flagValueAfter(args, "--subnet"), flagValueAfter(args, "--gateway"), nil,
+				)
+				mu.Unlock()
+				return []byte("new-" + netName), nil
+			default:
+				return nil, errors.New("unexpected command")
+			}
+		},
 	}
 }
 
@@ -315,63 +327,84 @@ func TestBridgeReconciler_FailClosedOnDockerDesktopAndUnverifiedIsolation(t *tes
 	for _, tc := range desktopPayloads {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			runner := &fakeDockerCommandRunner{
-				handler: func(_ context.Context, _ string, args []string) ([]byte, error) {
-					if len(args) > 0 && args[0] == "info" {
-						return []byte(tc.infoJSON), nil
-					}
-					return nil, errors.New("unexpected command after fail-closed")
-				},
-			}
-			cfg := DefaultBridgeConfig()
-			cfg.DockerEndpoint = tc.endpoint
-			reconciler, err := NewBridgeReconciler(runner, cfg)
-			if err != nil {
-				t.Fatalf("NewBridgeReconciler failed: %v", err)
-			}
-			if _, err := reconciler.Reconcile(context.Background()); err == nil {
-				t.Fatalf("expected fail-closed error for %s, got nil", tc.name)
-			} else if workflow.ClassifyError(err) != workflow.ErrorClassTerminalPolicy {
-				t.Fatalf("expected terminal_policy for %s, got %v", tc.name, err)
-			}
+			assertDesktopPayloadFailsClosed(t, tc.name, tc.endpoint, tc.infoJSON)
 		})
 	}
 
-	// Post-create inspect fails to prove enable_icc=false -> must fail closed!
-	runnerBadPostVerify := &fakeDockerCommandRunner{
-		handler: func(_ context.Context, _ string, args []string) ([]byte, error) {
-			if len(args) > 0 && args[0] == "info" {
-				return nativeLinuxDockerInfoJSON("overlay2", "extfs"), nil
-			}
-			if len(args) >= 2 && args[0] == "network" && args[1] == "inspect" {
-				// Always report missing on first check, then unverified on post-create check.
-				return bridgeInspectJSON(args[len(args)-1], "id-1", "bridge", true, "true", DefaultWriterSubnet, DefaultWriterGateway, nil), nil
-			}
-			if len(args) >= 2 && args[0] == "network" && args[1] == "rm" {
-				return []byte("ok"), nil
-			}
-			if len(args) >= 2 && args[0] == "network" && args[1] == "create" {
-				return []byte("id-1"), nil
-			}
-			return nil, errors.New("unexpected command")
-		},
-	}
-	reconciler, err := NewBridgeReconciler(runnerBadPostVerify, DefaultBridgeConfig())
-	if err != nil {
-		t.Fatalf("NewBridgeReconciler failed: %v", err)
-	}
-	if _, err := reconciler.Reconcile(context.Background()); err == nil || workflow.ClassifyError(err) != workflow.ErrorClassTerminalPolicy {
-		t.Fatalf("expected terminal_policy on unverified enable_icc=false, got %v", err)
-	}
+	assertUnverifiedICCFlagFailsClosed(t)
 
 	// Overlapping subnets must be rejected at config validation.
-	_, err = BridgeConfigFromLLMProxy(config.LLMProxyConfig{
+	_, err := BridgeConfigFromLLMProxy(config.LLMProxyConfig{
 		WriterSubnet:    "10.200.28.0/24",
 		UntrustedSubnet: "10.200.28.128/25",
 	})
 	if !errors.Is(err, ErrBridgeDrift) {
 		t.Fatalf("expected ErrBridgeDrift on overlapping subnets, got %v", err)
 	}
+}
+
+func assertDesktopPayloadFailsClosed(t *testing.T, name, endpoint, infoJSON string) {
+	t.Helper()
+	runner := &fakeDockerCommandRunner{
+		handler: func(_ context.Context, _ string, args []string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "info" {
+				return []byte(infoJSON), nil
+			}
+			return nil, errors.New("unexpected command after fail-closed")
+		},
+	}
+	cfg := DefaultBridgeConfig()
+	cfg.DockerEndpoint = endpoint
+	reconciler, err := NewBridgeReconciler(runner, cfg)
+	if err != nil {
+		t.Fatalf("NewBridgeReconciler failed: %v", err)
+	}
+	if _, err := reconciler.Reconcile(context.Background()); err == nil {
+		t.Fatalf("expected fail-closed error for %s, got nil", name)
+	} else if workflow.ClassifyError(err) != workflow.ErrorClassTerminalPolicy {
+		t.Fatalf("expected terminal_policy for %s, got %v", name, err)
+	}
+}
+
+func assertUnverifiedICCFlagFailsClosed(t *testing.T) {
+	t.Helper()
+	// Post-create inspect fails to prove enable_icc=false -> must fail closed!
+	reconciler, err := NewBridgeReconciler(newUnverifiedICCFakeRunner(), DefaultBridgeConfig())
+	if err != nil {
+		t.Fatalf("NewBridgeReconciler failed: %v", err)
+	}
+	if _, err := reconciler.Reconcile(context.Background()); err == nil || workflow.ClassifyError(err) != workflow.ErrorClassTerminalPolicy {
+		t.Fatalf("expected terminal_policy on unverified enable_icc=false, got %v", err)
+	}
+}
+
+func newUnverifiedICCFakeRunner() *fakeDockerCommandRunner {
+	return &fakeDockerCommandRunner{
+		handler: func(_ context.Context, _ string, args []string) ([]byte, error) {
+			switch dockerSubcmd(args) {
+			case "info":
+				return nativeLinuxDockerInfoJSON("overlay2", "extfs"), nil
+			case "network inspect":
+				return bridgeInspectJSON(args[len(args)-1], "id-1", "bridge", true, "true", DefaultWriterSubnet, DefaultWriterGateway, nil), nil
+			case "network rm":
+				return []byte("ok"), nil
+			case "network create":
+				return []byte("id-1"), nil
+			default:
+				return nil, errors.New("unexpected command")
+			}
+		},
+	}
+}
+
+func dockerSubcmd(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	if args[0] == "network" && len(args) >= 2 {
+		return "network " + args[1]
+	}
+	return args[0]
 }
 
 func TestBridgeReconciler_StorageQuotaCapabilityDetection(t *testing.T) {

@@ -49,7 +49,7 @@ func TestStep1_BinaryFileDisallowed(t *testing.T) {
 	t.Parallel()
 
 	dir, baseSHA := initTestRepo(t, map[string]string{"go.mod": "module example.com/app\n\ngo 1.27.5\n"})
-	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{0x00, 0x01, 0x02, 0xff}, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{0x00, 0x01, 0x02, 0xff}, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runTestGit(t, dir, "add", "blob.bin")

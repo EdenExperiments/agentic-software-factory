@@ -172,22 +172,33 @@ func verifyReserveIdempotencyAndSettle(ctx context.Context, t *testing.T, store 
 		t.Fatalf("duplicate Reserve = (%+v, %v), want ID %q rem 2.00", res1Dup, err, res1.ReservationID)
 	}
 
+	verifySettleEpochAndPostSettleErrors(ctx, t, store, req1, res1.ReservationID)
+}
+
+func verifySettleEpochAndPostSettleErrors(
+	ctx context.Context,
+	t *testing.T,
+	store testBudgetStore,
+	req1 core.BudgetReserveRequest,
+	reservationID string,
+) {
+	t.Helper()
 	req1BadEpoch := req1
 	req1BadEpoch.ClaimEpoch = 2
 	if _, err := store.Reserve(ctx, req1BadEpoch); !errors.Is(err, ops.ErrClaimEpochMismatch) || !errors.Is(err, durable.ErrClaimEpochMismatch) {
 		t.Fatalf("expected ErrClaimEpochMismatch, got %v", err)
 	}
 
-	if err := store.Settle(ctx, core.BudgetSettleRequest{ReservationID: res1.ReservationID, RunID: req1.RunID, ClaimEpoch: 99, ActualUSD: 1.25}); !errors.Is(err, ops.ErrClaimEpochMismatch) {
+	if err := store.Settle(ctx, core.BudgetSettleRequest{ReservationID: reservationID, RunID: req1.RunID, ClaimEpoch: 99, ActualUSD: 1.25}); !errors.Is(err, ops.ErrClaimEpochMismatch) {
 		t.Fatalf("Settle wrong epoch err = %v, want ErrClaimEpochMismatch", err)
 	}
-	if err := store.Settle(ctx, core.BudgetSettleRequest{ReservationID: res1.ReservationID, RunID: req1.RunID, ClaimEpoch: 1, ActualUSD: 1.25}); err != nil {
+	if err := store.Settle(ctx, core.BudgetSettleRequest{ReservationID: reservationID, RunID: req1.RunID, ClaimEpoch: 1, ActualUSD: 1.25}); err != nil {
 		t.Fatalf("Settle(res1): %v", err)
 	}
-	if err := store.Release(ctx, res1.ReservationID, 1); !errors.Is(err, ops.ErrReservationNotActive) {
+	if err := store.Release(ctx, reservationID, 1); !errors.Is(err, ops.ErrReservationNotActive) {
 		t.Fatalf("Release settled err = %v, want ErrReservationNotActive", err)
 	}
-	if err := store.Settle(ctx, core.BudgetSettleRequest{ReservationID: res1.ReservationID, ClaimEpoch: 1, ActualUSD: 1.0}); !errors.Is(err, ops.ErrReservationNotActive) {
+	if err := store.Settle(ctx, core.BudgetSettleRequest{ReservationID: reservationID, ClaimEpoch: 1, ActualUSD: 1.0}); !errors.Is(err, ops.ErrReservationNotActive) {
 		t.Fatalf("second Settle err = %v, want ErrReservationNotActive", err)
 	}
 }

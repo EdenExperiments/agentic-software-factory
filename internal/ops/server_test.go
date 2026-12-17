@@ -266,23 +266,12 @@ func verifyPauseDrainResumeFlow(
 	drainer *stubDrainer,
 ) {
 	t.Helper()
-	pauseStatus, _, pauseBody := mustRequest(t, client, http.MethodPost, baseURL+"/api/ops/pause", "Bearer "+authCred, "trace-pause-1", strings.NewReader(`{"actor":"alice","reason":"maintenance"}`))
-	if pauseStatus != http.StatusOK || !strings.Contains(pauseBody, `"paused"`) {
-		t.Fatalf("POST /api/ops/pause = (%d, %s)", pauseStatus, pauseBody)
-	}
-
-	drainStatus, _, drainBody := mustRequest(t, client, http.MethodPost, baseURL+"/api/ops/drain", "Bearer "+authCred, "trace-drain-1", nil)
-	if drainStatus != http.StatusOK || !strings.Contains(drainBody, `"draining"`) || !strings.Contains(drainBody, `"drained":true`) {
-		t.Fatalf("POST /api/ops/drain = (%d, %s)", drainStatus, drainBody)
-	}
+	assertOpsPostContains(t, client, baseURL+"/api/ops/pause", authCred, "trace-pause-1", `{"actor":"alice","reason":"maintenance"}`, `"paused"`)
+	assertOpsPostContains(t, client, baseURL+"/api/ops/drain", authCred, "trace-drain-1", "", `"draining"`, `"drained":true`)
 	if drainer.called.Load() != 1 {
 		t.Fatalf("expected Drainer.StopAndDrain called once, got %d", drainer.called.Load())
 	}
-
-	resumeStatus, _, resumeBody := mustRequest(t, client, http.MethodPost, baseURL+"/api/ops/resume", "Bearer "+authCred, "trace-resume-1", nil)
-	if resumeStatus != http.StatusOK || !strings.Contains(resumeBody, `"running"`) {
-		t.Fatalf("POST /api/ops/resume = (%d, %s)", resumeStatus, resumeBody)
-	}
+	assertOpsPostContains(t, client, baseURL+"/api/ops/resume", authCred, "trace-resume-1", "", `"running"`)
 
 	entries, err := auditStore.ListRecent(ctx, 10)
 	if err != nil {
@@ -293,7 +282,30 @@ func verifyPauseDrainResumeFlow(
 	}
 }
 
+func assertOpsPostContains(t *testing.T, client *http.Client, url, authCred, traceID, body string, needles ...string) {
+	t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	status, _, respBody := mustRequest(t, client, http.MethodPost, url, "Bearer "+authCred, traceID, reader)
+	if status != http.StatusOK {
+		t.Fatalf("POST %s = (%d, %s)", url, status, respBody)
+	}
+	for _, needle := range needles {
+		if !strings.Contains(respBody, needle) {
+			t.Fatalf("POST %s missing %q in %s", url, needle, respBody)
+		}
+	}
+}
+
 func verifyStatusAndMetrics(t *testing.T, client *http.Client, baseURL, authCred string) {
+	t.Helper()
+	verifyOpsStatusPayload(t, client, baseURL, authCred)
+	verifyOpsPrometheusMetrics(t, client, baseURL)
+}
+
+func verifyOpsStatusPayload(t *testing.T, client *http.Client, baseURL, authCred string) {
 	t.Helper()
 	statusCode, _, statusBody := mustRequest(t, client, http.MethodGet, baseURL+"/api/ops/status", "Bearer "+authCred, "trace-status-1", nil)
 	if statusCode != http.StatusOK {
@@ -309,7 +321,10 @@ func verifyStatusAndMetrics(t *testing.T, client *http.Client, baseURL, authCred
 		statusPayload.Budget == nil || statusPayload.Budget.ActiveReservations != 1 {
 		t.Fatalf("unexpected status payload: %+v", statusPayload)
 	}
+}
 
+func verifyOpsPrometheusMetrics(t *testing.T, client *http.Client, baseURL string) {
+	t.Helper()
 	metricsCode, metricsHdr, metricsBody := mustRequest(t, client, http.MethodGet, baseURL+"/metrics", "", "", nil)
 	if metricsCode != http.StatusOK {
 		t.Fatalf("GET /metrics = (%d, %s)", metricsCode, metricsBody)

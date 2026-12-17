@@ -30,7 +30,7 @@ func TestRunTokenRegistryGenerationBridgeIsolationAndClassifier(t *testing.T) {
 		Classifier: classifier,
 	})
 
-	writerCred, err := reg.Register(RunSpec{
+	writerCred := mustRegisterRun(t, reg, RunSpec{
 		RunID:         "org/repo#1:e1:r1:writer:a1",
 		RepoFullName:  "org/repo",
 		TaskKey:       "org/repo#1",
@@ -42,14 +42,11 @@ func TestRunTokenRegistryGenerationBridgeIsolationAndClassifier(t *testing.T) {
 		Bridge:        BridgeWriter,
 		MaxCostUSD:    5.00,
 	})
-	if err != nil {
-		t.Fatalf("Register writer run: %v", err)
-	}
 	if len(writerCred) < 40 || !strings.HasPrefix(writerCred, runCredentialPrefix) {
 		t.Fatalf("unexpected generated credential format/length: len=%d", len(writerCred))
 	}
 
-	untrustedCred, err := reg.Register(RunSpec{
+	untrustedCred := mustRegisterRun(t, reg, RunSpec{
 		RunID:         "org/repo#pr-7:e1:r1:pr_review:a1",
 		RepoFullName:  "org/repo",
 		TaskKey:       "org/repo#pr-7",
@@ -60,9 +57,6 @@ func TestRunTokenRegistryGenerationBridgeIsolationAndClassifier(t *testing.T) {
 		Models:        []string{"openai/gpt-5.2"},
 		Bridge:        BridgeUntrusted,
 	})
-	if err != nil {
-		t.Fatalf("Register untrusted run: %v", err)
-	}
 	if writerCred == untrustedCred {
 		t.Fatal("expected distinct random credentials per run")
 	}
@@ -73,7 +67,21 @@ func TestRunTokenRegistryGenerationBridgeIsolationAndClassifier(t *testing.T) {
 		t.Fatalf("expected classifier to redact registered credentials, got %q", redacted)
 	}
 
-	// Bridge isolation: writer works only on writer; untrusted works only on untrusted.
+	assertBridgeIsolationAndAuthErrors(t, reg, writerCred, untrustedCred)
+	assertInvalidCredentialsRejected(t, reg, writerCred)
+}
+
+func mustRegisterRun(t *testing.T, reg *RunTokenRegistry, spec RunSpec) string {
+	t.Helper()
+	cred, err := reg.Register(spec)
+	if err != nil {
+		t.Fatalf("Register %s: %v", spec.RunID, err)
+	}
+	return cred
+}
+
+func assertBridgeIsolationAndAuthErrors(t *testing.T, reg *RunTokenRegistry, writerCred, untrustedCred string) {
+	t.Helper()
 	meta, err := reg.Authenticate(BridgeWriter, writerCred)
 	if err != nil {
 		t.Fatalf("Authenticate writer on writer bridge failed: %v", err)
@@ -81,7 +89,6 @@ func TestRunTokenRegistryGenerationBridgeIsolationAndClassifier(t *testing.T) {
 	if meta.RunID != "org/repo#1:e1:r1:writer:a1" || meta.ReservationID != "res-writer-1" || meta.Pool != core.BudgetPoolFactory {
 		t.Fatalf("unexpected metadata: %+v", meta)
 	}
-
 	if _, err := reg.Authenticate(BridgeUntrusted, writerCred); !errors.Is(err, ErrBridgeMismatch) || !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected ErrBridgeMismatch/ErrUnauthorized for writer cred on untrusted bridge, got %v", err)
 	}
@@ -91,8 +98,10 @@ func TestRunTokenRegistryGenerationBridgeIsolationAndClassifier(t *testing.T) {
 	if _, err := reg.Authenticate(BridgeUntrusted, untrustedCred); err != nil {
 		t.Fatalf("Authenticate untrusted on untrusted bridge failed: %v", err)
 	}
+}
 
-	// Tampered and empty credentials fail auth.
+func assertInvalidCredentialsRejected(t *testing.T, reg *RunTokenRegistry, writerCred string) {
+	t.Helper()
 	tampered := writerCred[:len(writerCred)-1] + "X"
 	if tampered == writerCred {
 		tampered = writerCred[:len(writerCred)-1] + "Y"
@@ -145,34 +154,42 @@ func TestRunTokenRegistryValidationAndErrors(t *testing.T) {
 
 func TestRunTokenRegistryCancelAndRevocation(t *testing.T) {
 	reg := NewRunTokenRegistry(RegistryConfig{})
-	cred, err := reg.Register(RunSpec{
+	cred := mustRegisterRun(t, reg, RunSpec{
 		RunID:    "run-cancel-1",
 		Provider: metering.ProviderAnthropic,
 		Models:   []string{"anthropic/claude-sonnet-4-6"},
 		Bridge:   BridgeWriter,
 	})
-	if err != nil {
-		t.Fatalf("Register: %v", err)
-	}
 
+	assertActiveCancelLifecycle(t, reg, "run-cancel-1")
+	assertRevokeRunCancelsAndBlocks(t, reg, "run-cancel-1", cred)
+
+	reg.Unregister("run-cancel-1")
+	if _, ok := reg.Get("run-cancel-1"); ok {
+		t.Fatal("expected unregistered run removed")
+	}
+}
+
+func assertActiveCancelLifecycle(t *testing.T, reg *RunTokenRegistry, runID string) {
+	t.Helper()
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	id1, err := reg.RegisterCancel("run-cancel-1", cancel1)
+	id1, err := reg.RegisterCancel(runID, cancel1)
 	if err != nil {
 		t.Fatalf("RegisterCancel 1: %v", err)
 	}
-	id2, err := reg.RegisterCancel("run-cancel-1", cancel2)
+	id2, err := reg.RegisterCancel(runID, cancel2)
 	if err != nil {
 		t.Fatalf("RegisterCancel 2: %v", err)
 	}
 
-	meta, ok := reg.Get("run-cancel-1")
+	meta, ok := reg.Get(runID)
 	if !ok || meta.ActiveRequests != 2 {
 		t.Fatalf("expected ActiveRequests=2, got ok=%v meta=%+v", ok, meta)
 	}
 
-	reg.UnregisterCancel("run-cancel-1", id1)
-	if n := reg.CancelActiveRequests("run-cancel-1"); n != 1 {
+	reg.UnregisterCancel(runID, id1)
+	if n := reg.CancelActiveRequests(runID); n != 1 {
 		t.Fatalf("CancelActiveRequests = %d, want 1", n)
 	}
 	if ctx1.Err() != nil {
@@ -182,13 +199,15 @@ func TestRunTokenRegistryCancelAndRevocation(t *testing.T) {
 		t.Fatal("active ctx2 should have been cancelled")
 	}
 	_ = id2
+}
 
-	// Register a new request, then revoke run.
+func assertRevokeRunCancelsAndBlocks(t *testing.T, reg *RunTokenRegistry, runID, cred string) {
+	t.Helper()
 	ctx3, cancel3 := context.WithCancel(context.Background())
-	if _, err := reg.RegisterCancel("run-cancel-1", cancel3); err != nil {
+	if _, err := reg.RegisterCancel(runID, cancel3); err != nil {
 		t.Fatalf("RegisterCancel 3: %v", err)
 	}
-	if n := reg.RevokeRun("run-cancel-1", "budget_exhausted"); n != 1 {
+	if n := reg.RevokeRun(runID, "budget_exhausted"); n != 1 {
 		t.Fatalf("RevokeRun = %d, want 1", n)
 	}
 	if !errors.Is(ctx3.Err(), context.Canceled) {
@@ -198,18 +217,12 @@ func TestRunTokenRegistryCancelAndRevocation(t *testing.T) {
 		t.Fatalf("expected ErrRunRevoked(budget_exhausted), got meta=%+v err=%v", meta, err)
 	}
 
-	// RegisterCancel on revoked run cancels immediately and returns ErrRunRevoked.
 	ctx4, cancel4 := context.WithCancel(context.Background())
-	if _, err := reg.RegisterCancel("run-cancel-1", cancel4); !errors.Is(err, ErrRunRevoked) {
+	if _, err := reg.RegisterCancel(runID, cancel4); !errors.Is(err, ErrRunRevoked) {
 		t.Fatalf("expected ErrRunRevoked on RegisterCancel, got %v", err)
 	}
 	if !errors.Is(ctx4.Err(), context.Canceled) {
 		t.Fatal("ctx4 should be immediately cancelled")
-	}
-
-	reg.Unregister("run-cancel-1")
-	if _, ok := reg.Get("run-cancel-1"); ok {
-		t.Fatal("expected unregistered run removed")
 	}
 }
 
@@ -219,16 +232,12 @@ func TestRunTokenRegistryConcurrentAccess(t *testing.T) {
 	creds := make([]string, workers)
 	for i := range workers {
 		runID := fmt.Sprintf("concurrent-run-%d", i)
-		c, err := reg.Register(RunSpec{
+		creds[i] = mustRegisterRun(t, reg, RunSpec{
 			RunID:    runID,
 			Provider: metering.ProviderOpenAI,
 			Models:   []string{"openai/gpt-5.2"},
 			Bridge:   BridgeWriter,
 		})
-		if err != nil {
-			t.Fatalf("Register %s: %v", runID, err)
-		}
-		creds[i] = c
 	}
 
 	var cancelled atomic.Int64
@@ -237,39 +246,47 @@ func TestRunTokenRegistryConcurrentAccess(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			runID := fmt.Sprintf("concurrent-run-%d", idx)
-			cred := creds[idx]
-			for step := range 30 {
-				if _, err := reg.Authenticate(BridgeWriter, cred); err != nil {
-					t.Errorf("Authenticate %s step %d: %v", runID, step, err)
-				}
-				_, cancel := context.WithCancel(context.Background())
-				cid, err := reg.RegisterCancel(runID, func() {
-					cancelled.Add(1)
-					cancel()
-				})
-				if err != nil {
-					t.Errorf("RegisterCancel %s: %v", runID, err)
-					continue
-				}
-				_ = reg.RecordUsage(runID, UsageRecord{
-					RequestID: fmt.Sprintf("%s-%d", runID, step),
-					Model:     "openai/gpt-5.2",
-					Provider:  metering.ProviderOpenAI,
-					Usage:     core.LLMUsage{InputTokens: 10, OutputTokens: 5, CostUSD: 0.001},
-				})
-				_, _ = reg.Get(runID)
-				if step%5 == 0 {
-					reg.CancelActiveRequests(runID)
-				} else {
-					reg.UnregisterCancel(runID, cid)
-					cancel()
-				}
-			}
+			runConcurrentTokenWorker(t, reg, fmt.Sprintf("concurrent-run-%d", idx), creds[idx], &cancelled)
 		}(i)
 	}
 	wg.Wait()
 
+	assertConcurrentRunTotals(t, reg, workers, &cancelled)
+}
+
+func runConcurrentTokenWorker(t *testing.T, reg *RunTokenRegistry, runID, cred string, cancelled *atomic.Int64) {
+	t.Helper()
+	for step := range 30 {
+		if _, err := reg.Authenticate(BridgeWriter, cred); err != nil {
+			t.Errorf("Authenticate %s step %d: %v", runID, step, err)
+		}
+		_, cancel := context.WithCancel(context.Background())
+		cid, err := reg.RegisterCancel(runID, func() {
+			cancelled.Add(1)
+			cancel()
+		})
+		if err != nil {
+			t.Errorf("RegisterCancel %s: %v", runID, err)
+			continue
+		}
+		_ = reg.RecordUsage(runID, UsageRecord{
+			RequestID: fmt.Sprintf("%s-%d", runID, step),
+			Model:     "openai/gpt-5.2",
+			Provider:  metering.ProviderOpenAI,
+			Usage:     core.LLMUsage{InputTokens: 10, OutputTokens: 5, CostUSD: 0.001},
+		})
+		_, _ = reg.Get(runID)
+		if step%5 == 0 {
+			reg.CancelActiveRequests(runID)
+		} else {
+			reg.UnregisterCancel(runID, cid)
+			cancel()
+		}
+	}
+}
+
+func assertConcurrentRunTotals(t *testing.T, reg *RunTokenRegistry, workers int, cancelled *atomic.Int64) {
+	t.Helper()
 	for i := range workers {
 		runID := fmt.Sprintf("concurrent-run-%d", i)
 		meta, ok := reg.Get(runID)

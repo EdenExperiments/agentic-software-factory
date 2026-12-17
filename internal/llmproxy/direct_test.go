@@ -796,8 +796,8 @@ func TestDirectCompletionModelAliasResolutionAndSingleProvider(t *testing.T) {
 	providers, err := ProvidersFromDaemonConfig(config.LLMProxyConfig{
 		Providers: map[string]config.ProviderConfig{
 			"anthropic": {BaseURL: upstream.URL, APIKeyEnv: "ANTH_KEY"},
-			"openai":    {BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_KEY_UNSET"},
-			"google":    {BaseURL: "https://generativelanguage.googleapis.com", APIKeyEnv: "GEMINI_KEY_UNSET"},
+			"openai":    {BaseURL: "https://api.openai.com/v1", APIKeyEnv: "ENV_B"},
+			"google":    {BaseURL: "https://generativelanguage.googleapis.com", APIKeyEnv: "ENV_C"},
 		},
 	}, func(k string) string {
 		if k == "ANTH_KEY" {

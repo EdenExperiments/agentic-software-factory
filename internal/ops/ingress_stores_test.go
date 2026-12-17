@@ -58,36 +58,34 @@ func verifyPostgresETagCacheStore(ctx context.Context, t *testing.T, opsPool *pg
 	}
 
 	hw := clk.Now().Add(-5 * time.Minute)
-	if err := store.Put(ctx, ingress.ETagCacheEntry{
+	putAndVerifyETagEntry(ctx, t, store, ingress.ETagCacheEntry{
 		StreamKey:           streamKey,
 		ETag:                `"v1"`,
 		HighWaterAt:         &hw,
 		PollIntervalSeconds: 15,
-	}); err != nil {
-		t.Fatalf("Put v1: %v", err)
-	}
-
-	got, found, err := store.Get(ctx, streamKey)
-	if err != nil || !found || got.ETag != `"v1"` || got.PollIntervalSeconds != 15 {
-		t.Fatalf("Get v1 = (%+v, %v, %v)", got, found, err)
-	}
-	if got.HighWaterAt == nil || !got.HighWaterAt.Equal(hw) {
-		t.Fatalf("HighWaterAt = %v, want %v", got.HighWaterAt, hw)
-	}
+	})
 
 	hw2 := hw.Add(2 * time.Minute)
-	if err := store.Put(ctx, ingress.ETagCacheEntry{
+	putAndVerifyETagEntry(ctx, t, store, ingress.ETagCacheEntry{
 		StreamKey:           streamKey,
 		ETag:                `"v2"`,
 		HighWaterAt:         &hw2,
 		PollIntervalSeconds: 45,
 		UpdatedAt:           clk.Now(),
-	}); err != nil {
-		t.Fatalf("Put v2: %v", err)
+	})
+}
+
+func putAndVerifyETagEntry(ctx context.Context, t *testing.T, store *ops.PostgresETagCacheStore, entry ingress.ETagCacheEntry) {
+	t.Helper()
+	if err := store.Put(ctx, entry); err != nil {
+		t.Fatalf("Put %s: %v", entry.ETag, err)
 	}
-	got2, found, err := store.Get(ctx, streamKey)
-	if err != nil || !found || got2.ETag != `"v2"` || got2.PollIntervalSeconds != 45 {
-		t.Fatalf("Get v2 = (%+v, %v, %v)", got2, found, err)
+	got, found, err := store.Get(ctx, entry.StreamKey)
+	if err != nil || !found || got.ETag != entry.ETag || got.PollIntervalSeconds != entry.PollIntervalSeconds {
+		t.Fatalf("Get %s = (%+v, %v, %v)", entry.ETag, got, found, err)
+	}
+	if entry.HighWaterAt != nil && (got.HighWaterAt == nil || !got.HighWaterAt.Equal(*entry.HighWaterAt)) {
+		t.Fatalf("HighWaterAt = %v, want %v", got.HighWaterAt, *entry.HighWaterAt)
 	}
 }
 

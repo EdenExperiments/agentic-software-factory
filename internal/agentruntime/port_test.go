@@ -12,6 +12,13 @@ import (
 func TestCanonicalRunID_ValidationAndFormatting(t *testing.T) {
 	t.Parallel()
 
+	assertValidAndInvalidCanonicalRunIDs(t)
+	id := assertCanonicalRunIDFormattingAndNames(t)
+	assertCanonicalRunIDErrors(t, id)
+}
+
+func assertValidAndInvalidCanonicalRunIDs(t *testing.T) {
+	t.Helper()
 	validCases := []string{
 		"r1",
 		"run-1",
@@ -32,32 +39,19 @@ func TestCanonicalRunID_ValidationAndFormatting(t *testing.T) {
 	}
 
 	invalidCases := []string{
-		"",
-		"a",
-		" ",
-		" run-1",
-		"run-1 ",
-		"-leading-dash",
-		".leading-dot",
-		"_leading-underscore",
-		"trailing-dot.",
-		"double..dot",
-		"..",
-		"org/repo#1:e1:r1:writer:a1",
-		"org/repo",
-		`org\repo`,
-		"run:1",
-		"run#1",
-		"run 1",
-		"run$(id)",
-		strings.Repeat("a", MaxCanonicalRunIDLen+1),
+		"", "a", " ", " run-1", "run-1 ", "-leading-dash", ".leading-dot", "_leading-underscore",
+		"trailing-dot.", "double..dot", "..", "org/repo#1:e1:r1:writer:a1", "org/repo",
+		`org\repo`, "run:1", "run#1", "run 1", "run$(id)", strings.Repeat("a", MaxCanonicalRunIDLen+1),
 	}
 	for _, tc := range invalidCases {
 		if _, err := ParseCanonicalRunID(tc); !errors.Is(err, ErrInvalidRunID) {
 			t.Fatalf("ParseCanonicalRunID(%q) expected ErrInvalidRunID, got %v", tc, err)
 		}
 	}
+}
 
+func assertCanonicalRunIDFormattingAndNames(t *testing.T) CanonicalRunID {
+	t.Helper()
 	id, err := FormatCanonicalRunID("Acme/My.Repo", 42, 1, 2, config.LaneWriter, 3)
 	if err != nil {
 		t.Fatalf("FormatCanonicalRunID failed: %v", err)
@@ -90,7 +84,11 @@ func TestCanonicalRunID_ValidationAndFormatting(t *testing.T) {
 	if len(longID) > MaxCanonicalRunIDLen {
 		t.Fatalf("expected length <= %d, got %d (%q)", MaxCanonicalRunIDLen, len(longID), longID)
 	}
+	return id
+}
 
+func assertCanonicalRunIDErrors(t *testing.T, id CanonicalRunID) {
+	t.Helper()
 	cname, err := id.ContainerName("factory-oc")
 	if err != nil {
 		t.Fatalf("ContainerName failed: %v", err)
@@ -123,6 +121,21 @@ func TestCanonicalRunID_ValidationAndFormatting(t *testing.T) {
 func TestCanonicalRunScope_AndLaneMapping(t *testing.T) {
 	t.Parallel()
 
+	assertCanonicalRunScopeParsing(t)
+	assertRunScopeForLaneMappings(t)
+}
+
+func assertCanonicalRunScopeParsing(t *testing.T) {
+	t.Helper()
+	assertWriterScopeParsing(t)
+	assertUntrustedScopeParsing(t)
+	if _, err := ParseCanonicalRunScope("unknown"); !errors.Is(err, ErrInvalidRunScope) {
+		t.Fatalf("expected ErrInvalidRunScope, got %v", err)
+	}
+}
+
+func assertWriterScopeParsing(t *testing.T) {
+	t.Helper()
 	scopeW, err := ParseCanonicalRunScope("writer")
 	if err != nil || !scopeW.IsWriter() || scopeW.IsUntrusted() || scopeW.ExecutionPath() != "path_b" {
 		t.Fatalf("unexpected writer scope result: %q, err=%v", scopeW, err)
@@ -131,7 +144,10 @@ func TestCanonicalRunScope_AndLaneMapping(t *testing.T) {
 	if err != nil || scopeB != RunScopeWriter {
 		t.Fatalf("expected path_b -> writer, got %q, err=%v", scopeB, err)
 	}
+}
 
+func assertUntrustedScopeParsing(t *testing.T) {
+	t.Helper()
 	scopeU, err := ParseCanonicalRunScope("UNTRUSTED")
 	if err != nil || !scopeU.IsUntrusted() || scopeU.IsWriter() || scopeU.ExecutionPath() != "path_a" {
 		t.Fatalf("unexpected untrusted scope result: %q, err=%v", scopeU, err)
@@ -140,10 +156,10 @@ func TestCanonicalRunScope_AndLaneMapping(t *testing.T) {
 	if err != nil || scopeA != RunScopeUntrusted {
 		t.Fatalf("expected path-a -> untrusted, got %q, err=%v", scopeA, err)
 	}
+}
 
-	if _, err := ParseCanonicalRunScope("unknown"); !errors.Is(err, ErrInvalidRunScope) {
-		t.Fatalf("expected ErrInvalidRunScope, got %v", err)
-	}
+func assertRunScopeForLaneMappings(t *testing.T) {
+	t.Helper()
 	if RunScopeForLane(config.LanePRReview, false) != RunScopeUntrusted {
 		t.Fatal("expected LanePRReview -> untrusted")
 	}
@@ -161,6 +177,12 @@ func TestCanonicalRunScope_AndLaneMapping(t *testing.T) {
 func TestRunRequest_AndMountValidation(t *testing.T) {
 	t.Parallel()
 
+	assertRunRequestValidationAndStates(t)
+	assertMountAndSessionSpecs(t)
+}
+
+func assertRunRequestValidationAndStates(t *testing.T) {
+	t.Helper()
 	validReq := RunRequest{
 		RunID:        "run-writer-1",
 		RepoFullName: "org/repo",
@@ -192,7 +214,10 @@ func TestRunRequest_AndMountValidation(t *testing.T) {
 	if RunStatePending.IsTerminal() || RunStateStarting.IsTerminal() || RunStateRunning.IsTerminal() {
 		t.Fatal("expected active RunStates to report IsTerminal() == false")
 	}
+}
 
+func assertMountAndSessionSpecs(t *testing.T) {
+	t.Helper()
 	m := MountSpec{
 		Type:     MountTypeBind,
 		Source:   "/var/lib/factoryd/cache",

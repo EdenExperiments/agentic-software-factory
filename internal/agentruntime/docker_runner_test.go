@@ -818,8 +818,8 @@ func assertStopAndRemoveCleansTempPaths(t *testing.T, dr *DockerRunner, runner *
 	if err := dr.StopAndRemoveWithTempPaths(t.Context(), "c1", []string{extraDir}); err != nil {
 		t.Fatalf("StopAndRemoveWithTempPaths: %v", err)
 	}
-	assertPathRemoved(t, trackedDir)
-	assertPathRemoved(t, extraDir)
+	assertRunnerPathRemoved(t, trackedDir)
+	assertRunnerPathRemoved(t, extraDir)
 	assertStopSawGrace(t, runner.Calls(), "7")
 
 	if err := dr.StopAndRemoveWithTempPaths(t.Context(), "c1", []string{outsideDir}); err == nil {
@@ -830,7 +830,7 @@ func assertStopAndRemoveCleansTempPaths(t *testing.T, dr *DockerRunner, runner *
 	}
 }
 
-func assertPathRemoved(t *testing.T, p string) {
+func assertRunnerPathRemoved(t *testing.T, p string) {
 	t.Helper()
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Fatalf("expected %s to be removed, err=%v", p, err)

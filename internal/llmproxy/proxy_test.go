@@ -155,7 +155,7 @@ func decodeErrorCode(t *testing.T, body []byte) string {
 	return env.Error.Code
 }
 
-func doProxyHTTP(t *testing.T, baseURL, path, method string, headers map[string]string, body string) (int, []byte) {
+func doProxyHTTP(t *testing.T, baseURL, path string, headers map[string]string, body string) (int, []byte) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -164,7 +164,7 @@ func doProxyHTTP(t *testing.T, baseURL, path, method string, headers map[string]
 	if body != "" {
 		bodyReader = strings.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bodyReader)
 	if err != nil {
 		t.Fatalf("NewRequestWithContext: %v", err)
 	}
@@ -187,13 +187,13 @@ func doProxyHTTP(t *testing.T, baseURL, path, method string, headers map[string]
 func TestProvidersFromDaemonConfigSingleProvider(t *testing.T) {
 	cfg := config.LLMProxyConfig{
 		Providers: map[string]config.ProviderConfig{
-			"anthropic": {BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTH_KEY_ENV"},
-			"openai":    {BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OAI_KEY_ENV"},
-			"google":    {BaseURL: "https://generativelanguage.googleapis.com", APIKeyEnv: "GEM_KEY_ENV"},
+			"anthropic": {BaseURL: "https://api.anthropic.com", APIKeyEnv: "ENV_A"},
+			"openai":    {BaseURL: "https://api.openai.com/v1", APIKeyEnv: "ENV_B"},
+			"google":    {BaseURL: "https://generativelanguage.googleapis.com", APIKeyEnv: "ENV_C"},
 		},
 	}
 	envMap := map[string]string{
-		"ANTH_KEY_ENV": "dummy_anthropic_env_val",
+		"ENV_A": "dummy_anthropic_env_val",
 	}
 	resolved, err := ProvidersFromDaemonConfig(cfg, func(k string) string { return envMap[k] })
 	if err != nil {
@@ -224,77 +224,74 @@ func TestDualBridgeProxyStartShutdownAndBridgeIsolation(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
+	proxy := mustStartDualBridgeProxy(t, DualBridgeProxyConfig{
 		WriterListenAddr:    "127.0.0.1:0",
 		UntrustedListenAddr: "127.0.0.1:0",
 		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
 		},
 		Pricing: testPricingTable(t),
 	})
-	if err != nil {
-		t.Fatalf("NewDualBridgeProxy: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := proxy.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() {
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutCancel()
-		if err := proxy.Shutdown(shutCtx); err != nil {
-			t.Errorf("Shutdown: %v", err)
-		}
-	}()
 
 	if proxy.writerSrv.ReadHeaderTimeout <= 0 || proxy.writerSrv.IdleTimeout <= 0 ||
 		proxy.untrustedSrv.ReadHeaderTimeout <= 0 || proxy.untrustedSrv.IdleTimeout <= 0 {
 		t.Fatal("expected explicit HTTP server timeouts on both bridge servers")
 	}
 
-	writerCred, err := proxy.Registry().Register(RunSpec{
-		RunID:    "run-writer-iso",
-		Provider: metering.ProviderAnthropic,
-		Models:   []string{"anthropic/claude-sonnet-4-6"},
-		Bridge:   BridgeWriter,
+	writerCred := mustRegisterProxyRun(t, proxy, RunSpec{
+		RunID: "run-writer-iso", Provider: metering.ProviderAnthropic, Models: []string{"anthropic/claude-sonnet-4-6"}, Bridge: BridgeWriter,
 	})
-	if err != nil {
-		t.Fatalf("Register writer: %v", err)
-	}
-	untrustedCred, err := proxy.Registry().Register(RunSpec{
-		RunID:    "run-untrusted-iso",
-		Provider: metering.ProviderAnthropic,
-		Models:   []string{"anthropic/claude-sonnet-4-6"},
-		Bridge:   BridgeUntrusted,
+	untrustedCred := mustRegisterProxyRun(t, proxy, RunSpec{
+		RunID: "run-untrusted-iso", Provider: metering.ProviderAnthropic, Models: []string{"anthropic/claude-sonnet-4-6"}, Bridge: BridgeUntrusted,
 	})
-	if err != nil {
-		t.Fatalf("Register untrusted: %v", err)
-	}
 
 	writerURL := "http://" + proxy.WriterAddr()
 	untrustedURL := "http://" + proxy.UntrustedAddr()
 	payload := `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`
 
-	// Writer cred allowed on writer bridge, rejected (401) on untrusted bridge.
-	code, _ := doProxyHTTP(t, writerURL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": writerCred}, payload)
-	if code != http.StatusOK {
-		t.Fatalf("writer cred on writer bridge status = %d, want 200", code)
-	}
-	code, body := doProxyHTTP(t, untrustedURL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": writerCred}, payload)
-	if code != http.StatusUnauthorized || decodeErrorCode(t, body) != "invalid_token" {
-		t.Fatalf("writer cred on untrusted bridge = (%d, %s), want 401 invalid_token", code, string(body))
-	}
+	assertBridgeCredIsolation(t, "writer", writerURL, untrustedURL, writerCred, payload)
+	assertBridgeCredIsolation(t, "untrusted", untrustedURL, writerURL, untrustedCred, payload)
+}
 
-	// Untrusted cred allowed on untrusted bridge, rejected (401) on writer bridge.
-	code, _ = doProxyHTTP(t, untrustedURL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": untrustedCred}, payload)
-	if code != http.StatusOK {
-		t.Fatalf("untrusted cred on untrusted bridge status = %d, want 200", code)
+func mustStartDualBridgeProxy(t *testing.T, cfg DualBridgeProxyConfig) *DualBridgeProxy {
+	t.Helper()
+	proxy, err := NewDualBridgeProxy(cfg)
+	if err != nil {
+		t.Fatalf("NewDualBridgeProxy: %v", err)
 	}
-	code, body = doProxyHTTP(t, writerURL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": untrustedCred}, payload)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := proxy.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		if err := proxy.Shutdown(shutCtx); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+	return proxy
+}
+
+func mustRegisterProxyRun(t *testing.T, proxy *DualBridgeProxy, spec RunSpec) string {
+	t.Helper()
+	cred, err := proxy.Registry().Register(spec)
+	if err != nil {
+		t.Fatalf("Register %s: %v", spec.RunID, err)
+	}
+	return cred
+}
+
+func assertBridgeCredIsolation(t *testing.T, label, allowedURL, blockedURL, cred, payload string) {
+	t.Helper()
+	code, _ := doProxyHTTP(t, allowedURL, "/v1/messages", map[string]string{"x-api-key": cred}, payload)
+	if code != http.StatusOK {
+		t.Fatalf("%s cred on %s bridge status = %d, want 200", label, label, code)
+	}
+	code, body := doProxyHTTP(t, blockedURL, "/v1/messages", map[string]string{"x-api-key": cred}, payload)
 	if code != http.StatusUnauthorized || decodeErrorCode(t, body) != "invalid_token" {
-		t.Fatalf("untrusted cred on writer bridge = (%d, %s), want 401 invalid_token", code, string(body))
+		t.Fatalf("%s cred on opposite bridge = (%d, %s), want 401 invalid_token", label, code, string(body))
 	}
 }
 
@@ -341,7 +338,7 @@ func TestDualBridgeProxyPathNormalizationBypassesAndDisallowedEndpoints(t *testi
 		WriterListenAddr:    "127.0.0.1:0",
 		UntrustedListenAddr: "127.0.0.1:0",
 		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
 			metering.ProviderOpenAI:    {BaseURL: upstream.URL, APIKey: "dummy_openai_upstream"},
 		},
 	})
@@ -414,7 +411,7 @@ func TestDualBridgeProxyDisallowedModel403(t *testing.T) {
 
 	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
 		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
 		},
 	})
 	if err != nil {
@@ -433,7 +430,7 @@ func TestDualBridgeProxyDisallowedModel403(t *testing.T) {
 		t.Fatalf("Register: %v", err)
 	}
 
-	code, body := doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost,
+	code, body := doProxyHTTP(t, srv.URL, "/v1/messages",
 		map[string]string{"x-api-key": cred},
 		`{"model":"claude-opus-4-6","messages":[{"role":"user","content":"escalate"}]}`)
 	if code != http.StatusForbidden || decodeErrorCode(t, body) != "model_not_allowed" {
@@ -483,7 +480,7 @@ func TestDualBridgeProxySingleProviderCredentialInjection(t *testing.T) {
 
 	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
 		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
 			metering.ProviderOpenAI:    {BaseURL: upstream.URL + "/v1", APIKey: "dummy_openai_upstream"},
 			metering.ProviderGoogle:    {BaseURL: upstream.URL, APIKey: "dummy_google_upstream"},
 		},
@@ -505,7 +502,7 @@ func TestDualBridgeProxySingleProviderCredentialInjection(t *testing.T) {
 	})
 
 	// 1) Anthropic: strips client Authorization/x-goog-api-key/x-api-key/Cookie, injects ONLY x-api-key.
-	code, _ := doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{
+	code, _ := doProxyHTTP(t, srv.URL, "/v1/messages", map[string]string{
 		"Authorization":  "Bearer " + anthCred,
 		"x-api-key":      "sample_spoof_key",
 		"x-goog-api-key": "sample_spoof_goog",
@@ -518,14 +515,14 @@ func TestDualBridgeProxySingleProviderCredentialInjection(t *testing.T) {
 	mu.Lock()
 	got := captured
 	mu.Unlock()
-	assertStrEq(t, "anthropic x-api-key", got.xAnthHdr, "dummy_anthropic_upstream")
+	assertStrEq(t, "anthropic x-api-key", got.xAnthHdr, "dummy_anth")
 	assertStrEq(t, "anthropic Authorization stripped", got.authHdr, "")
 	assertStrEq(t, "anthropic x-goog-api-key stripped", got.xGoogHdr, "")
 	assertStrEq(t, "anthropic api-key stripped", got.azureHdr, "")
 	assertStrEq(t, "anthropic Cookie stripped", got.cookieHdr, "")
 
 	// 2) OpenAI with /v1 BaseURL suffix: strips client headers, preserves single /v1/chat/completions path, injects ONLY Bearer.
-	code, _ = doProxyHTTP(t, srv.URL, "/v1/chat/completions", http.MethodPost, map[string]string{
+	code, _ = doProxyHTTP(t, srv.URL, "/v1/chat/completions", map[string]string{
 		"x-api-key":      oaiCred,
 		"Authorization":  "Bearer sample_spoof_oai",
 		"x-goog-api-key": "sample_spoof_goog",
@@ -542,7 +539,7 @@ func TestDualBridgeProxySingleProviderCredentialInjection(t *testing.T) {
 	assertStrEq(t, "openai x-goog-api-key stripped", got.xGoogHdr, "")
 
 	// 3) Google with ?key= auth + ?alt=sse: strips ?key= while keeping ?alt=sse, injects ONLY x-goog-api-key.
-	code, _ = doProxyHTTP(t, srv.URL, "/v1beta/models/gemini-2.5-flash:generateContent?alt=sse&key="+googCred, http.MethodPost, map[string]string{
+	code, _ = doProxyHTTP(t, srv.URL, "/v1beta/models/gemini-2.5-flash:generateContent?alt=sse&key="+googCred, map[string]string{
 		"Authorization": "Bearer sample_spoof",
 		"x-api-key":     "sample_spoof_anth",
 	}, `{"contents":[]}`)
@@ -559,44 +556,17 @@ func TestDualBridgeProxySingleProviderCredentialInjection(t *testing.T) {
 }
 
 func TestDualBridgeProxyRealTimeSSEFlushAndUnwrap(t *testing.T) {
-	// Direct unit verification of teeResponseWriter Flusher + Unwrap.
-	rec := httptest.NewRecorder()
-	tee := &teeResponseWriter{dst: rec, provider: metering.ProviderOpenAI}
-	if tee.Unwrap() != rec {
-		t.Fatal("teeResponseWriter.Unwrap did not return underlying ResponseWriter")
-	}
-	if err := http.NewResponseController(tee).Flush(); err != nil {
-		t.Fatalf("ResponseController.Flush: %v", err)
-	}
-	if !rec.Flushed {
-		t.Fatal("expected Flushed=true on underlying recorder")
-	}
+	assertTeeResponseWriterFlush(t)
 
 	// End-to-end streaming flush verification: upstream holds chunk 2 until client receives chunk 1.
 	chunk1Sent := make(chan struct{})
 	releaseChunk2 := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		fl, _ := w.(http.Flusher)
-
-		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n")
-		if fl != nil {
-			fl.Flush()
-		}
-		close(chunk1Sent)
-
-		<-releaseChunk2
-		_, _ = io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")
-		if fl != nil {
-			fl.Flush()
-		}
-	}))
+	upstream := newDelayedSSEUpstream(chunk1Sent, releaseChunk2)
 	defer upstream.Close()
 
 	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
 		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
 		},
 		Pricing: testPricingTable(t),
 	})
@@ -606,7 +576,7 @@ func TestDualBridgeProxyRealTimeSSEFlushAndUnwrap(t *testing.T) {
 	srv := httptest.NewServer(proxy.WriterHandler())
 	defer srv.Close()
 
-	cred, _ := proxy.Registry().Register(RunSpec{
+	cred := mustRegisterProxyRun(t, proxy, RunSpec{
 		RunID: "sse-flush-run", Provider: metering.ProviderAnthropic, Models: []string{"anthropic/claude-sonnet-4-6"}, Bridge: BridgeWriter,
 	})
 
@@ -626,52 +596,101 @@ func TestDualBridgeProxyRealTimeSSEFlushAndUnwrap(t *testing.T) {
 	<-chunk1Sent
 	reader := bufio.NewReader(resp.Body)
 	line1, err := reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("expected immediate chunk 1 line before chunk 2 released: %v", err)
+	if err != nil || !strings.Contains(line1, "message_start") {
+		t.Fatalf("expected immediate chunk 1 line with message_start, got (%q, %v)", line1, err)
 	}
-	if !strings.Contains(line1, "message_start") {
-		t.Fatalf("unexpected first SSE line: %q", line1)
-	}
-	// Now release chunk 2 and consume rest of stream.
 	close(releaseChunk2)
 	rest, err := io.ReadAll(reader)
-	if err != nil {
-		t.Fatalf("ReadAll rest: %v", err)
+	if err != nil || !strings.Contains(string(rest), "message_delta") {
+		t.Fatalf("expected chunk 2 message_delta, got (%q, %v)", string(rest), err)
 	}
-	if !strings.Contains(string(rest), "message_delta") {
-		t.Fatalf("expected chunk 2 message_delta, got %q", string(rest))
+}
+
+func assertTeeResponseWriterFlush(t *testing.T) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	tee := &teeResponseWriter{dst: rec, provider: metering.ProviderOpenAI}
+	if tee.Unwrap() != rec {
+		t.Fatal("teeResponseWriter.Unwrap did not return underlying ResponseWriter")
 	}
+	if err := http.NewResponseController(tee).Flush(); err != nil {
+		t.Fatalf("ResponseController.Flush: %v", err)
+	}
+	if !rec.Flushed {
+		t.Fatal("expected Flushed=true on underlying recorder")
+	}
+}
+
+func newDelayedSSEUpstream(chunk1Sent, releaseChunk2 chan struct{}) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		close(chunk1Sent)
+
+		<-releaseChunk2
+		_, _ = io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+	}))
 }
 
 func TestDualBridgeProxyUsageAccountingAndSettleAllProviders(t *testing.T) {
 	var mu sync.Mutex
 	var openAIReqBodies []string
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newAccountingTestUpstream(&mu, &openAIReqBodies)
+	defer upstream.Close()
+
+	budget := &fakeBudgetPort{canReserve: true}
+	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
+		Providers: map[metering.Provider]ProviderUpstreamConfig{
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
+			metering.ProviderOpenAI:    {BaseURL: upstream.URL, APIKey: "dummy_openai_upstream"},
+			metering.ProviderGoogle:    {BaseURL: upstream.URL, APIKey: "dummy_google_upstream"},
+		},
+		Pricing: testPricingTable(t),
+		Budget:  budget,
+	})
+	if err != nil {
+		t.Fatalf("NewDualBridgeProxy: %v", err)
+	}
+	srv := httptest.NewServer(proxy.WriterHandler())
+	defer srv.Close()
+
+	anthCred := mustRegisterProxyRun(t, proxy, RunSpec{
+		RunID: "acct-anth", RepoFullName: "org/repo", TaskKey: "org/repo#1", Pool: core.BudgetPoolFactory,
+		ReservationID: "res-anth", ClaimEpoch: 2, Provider: metering.ProviderAnthropic, Models: []string{"anthropic/claude-opus-4-6"}, Bridge: BridgeWriter,
+	})
+	oaiCred := mustRegisterProxyRun(t, proxy, RunSpec{
+		RunID: "acct-oai", RepoFullName: "org/repo", TaskKey: "org/repo#2", Pool: core.BudgetPoolFactory,
+		ReservationID: "res-oai", ClaimEpoch: 3, Provider: metering.ProviderOpenAI, Models: []string{"openai/gpt-5.2"}, Bridge: BridgeWriter,
+	})
+	googCred := mustRegisterProxyRun(t, proxy, RunSpec{
+		RunID: "acct-goog", RepoFullName: "org/repo", TaskKey: "org/repo#3", Pool: core.BudgetPoolFactory,
+		ReservationID: "res-goog", ClaimEpoch: 4, Provider: metering.ProviderGoogle, Models: []string{"google/gemini-2.5-flash"}, Bridge: BridgeWriter,
+	})
+
+	assertAnthropicProviderAccounting(t, proxy, srv.URL, anthCred)
+	assertOpenAIProviderAccounting(t, proxy, srv.URL, oaiCred, &mu, &openAIReqBodies)
+	assertGoogleAndSettlementAccounting(t, proxy, srv.URL, googCred, budget)
+}
+
+func newAccountingTestUpstream(mu *sync.Mutex, openAIReqBodies *[]string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		switch r.URL.Path {
 		case "/v1/messages":
-			if strings.Contains(string(body), `"stream":true`) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, strings.Join([]string{
-					"event: message_start",
-					`data: {"type":"message_start","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100000,"cache_read_input_tokens":200000,"cache_creation_input_tokens":100000,"output_tokens":1}}}`,
-					"",
-					"event: content_block_delta",
-					`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Done"}}`,
-					"",
-					"event: message_delta",
-					`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20000}}`,
-					"",
-					"",
-				}, "\n"))
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"model":"claude-opus-4-6","stop_reason":"end_turn","usage":{"input_tokens":100000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":10000}}`)
+			writeAccountingAnthropicResponse(w, string(body))
 		case "/v1/chat/completions":
 			mu.Lock()
-			openAIReqBodies = append(openAIReqBodies, string(body))
+			*openAIReqBodies = append(*openAIReqBodies, string(body))
 			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, strings.Join([]string{
@@ -705,43 +724,36 @@ func TestDualBridgeProxyUsageAccountingAndSettleAllProviders(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer upstream.Close()
+}
 
-	budget := &fakeBudgetPort{canReserve: true}
-	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
-		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
-			metering.ProviderOpenAI:    {BaseURL: upstream.URL, APIKey: "dummy_openai_upstream"},
-			metering.ProviderGoogle:    {BaseURL: upstream.URL, APIKey: "dummy_google_upstream"},
-		},
-		Pricing: testPricingTable(t),
-		Budget:  budget,
-	})
-	if err != nil {
-		t.Fatalf("NewDualBridgeProxy: %v", err)
+func writeAccountingAnthropicResponse(w http.ResponseWriter, reqBody string) {
+	if strings.Contains(reqBody, `"stream":true`) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, strings.Join([]string{
+			"event: message_start",
+			`data: {"type":"message_start","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100000,"cache_read_input_tokens":200000,"cache_creation_input_tokens":100000,"output_tokens":1}}}`,
+			"",
+			"event: content_block_delta",
+			`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Done"}}`,
+			"",
+			"event: message_delta",
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20000}}`,
+			"",
+			"",
+		}, "\n"))
+		return
 	}
-	srv := httptest.NewServer(proxy.WriterHandler())
-	defer srv.Close()
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"model":"claude-opus-4-6","stop_reason":"end_turn","usage":{"input_tokens":100000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":10000}}`)
+}
 
-	anthCred, _ := proxy.Registry().Register(RunSpec{
-		RunID: "acct-anth", RepoFullName: "org/repo", TaskKey: "org/repo#1", Pool: core.BudgetPoolFactory,
-		ReservationID: "res-anth", ClaimEpoch: 2, Provider: metering.ProviderAnthropic, Models: []string{"anthropic/claude-opus-4-6"}, Bridge: BridgeWriter,
-	})
-	oaiCred, _ := proxy.Registry().Register(RunSpec{
-		RunID: "acct-oai", RepoFullName: "org/repo", TaskKey: "org/repo#2", Pool: core.BudgetPoolFactory,
-		ReservationID: "res-oai", ClaimEpoch: 3, Provider: metering.ProviderOpenAI, Models: []string{"openai/gpt-5.2"}, Bridge: BridgeWriter,
-	})
-	googCred, _ := proxy.Registry().Register(RunSpec{
-		RunID: "acct-goog", RepoFullName: "org/repo", TaskKey: "org/repo#3", Pool: core.BudgetPoolFactory,
-		ReservationID: "res-goog", ClaimEpoch: 4, Provider: metering.ProviderGoogle, Models: []string{"google/gemini-2.5-flash"}, Bridge: BridgeWriter,
-	})
-
-	// 1. Anthropic non-streaming JSON + Anthropic SSE streaming.
-	code, _ := doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": anthCred}, `{"model":"claude-opus-4-6"}`)
+func assertAnthropicProviderAccounting(t *testing.T, proxy *DualBridgeProxy, srvURL, anthCred string) {
+	t.Helper()
+	code, _ := doProxyHTTP(t, srvURL, "/v1/messages", map[string]string{"x-api-key": anthCred}, `{"model":"claude-opus-4-6"}`)
 	if code != http.StatusOK {
 		t.Fatalf("anthropic json status = %d", code)
 	}
-	code, _ = doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": anthCred}, `{"model":"claude-opus-4-6","stream":true}`)
+	code, _ = doProxyHTTP(t, srvURL, "/v1/messages", map[string]string{"x-api-key": anthCred}, `{"model":"claude-opus-4-6","stream":true}`)
 	if code != http.StatusOK {
 		t.Fatalf("anthropic sse status = %d", code)
 	}
@@ -749,19 +761,21 @@ func TestDualBridgeProxyUsageAccountingAndSettleAllProviders(t *testing.T) {
 	// Call 1: 100k*15/1M ($1.50) + 10k*75/1M ($0.75) = $2.25
 	// Call 2: 100k*15/1M ($1.50) + 20k*75/1M ($1.50) + 200k*1.5/1M ($0.30) + 100k*18.75/1M ($1.875) = $5.175
 	assertNearUSD(t, anthMeta.TotalUsage.CostUSD, 2.25+5.175)
+}
 
-	// 2. OpenAI chat completions SSE (verify include_usage injected) + responses incomplete SSE.
-	code, _ = doProxyHTTP(t, srv.URL, "/v1/chat/completions", http.MethodPost, map[string]string{"Authorization": "Bearer " + oaiCred}, `{"model":"gpt-5.2","stream":true}`)
+func assertOpenAIProviderAccounting(t *testing.T, proxy *DualBridgeProxy, srvURL, oaiCred string, mu *sync.Mutex, openAIReqBodies *[]string) {
+	t.Helper()
+	code, _ := doProxyHTTP(t, srvURL, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + oaiCred}, `{"model":"gpt-5.2","stream":true}`)
 	if code != http.StatusOK {
 		t.Fatalf("openai chat status = %d", code)
 	}
 	mu.Lock()
-	oaiSeen := append([]string(nil), openAIReqBodies...)
+	oaiSeen := append([]string(nil), (*openAIReqBodies)...)
 	mu.Unlock()
 	if len(oaiSeen) != 1 || !strings.Contains(oaiSeen[0], `"include_usage":true`) {
 		t.Fatalf("expected stream_options.include_usage=true injected upstream, got %v", oaiSeen)
 	}
-	code, _ = doProxyHTTP(t, srv.URL, "/v1/responses", http.MethodPost, map[string]string{"Authorization": "Bearer " + oaiCred}, `{"model":"gpt-5.2","stream":true}`)
+	code, _ = doProxyHTTP(t, srvURL, "/v1/responses", map[string]string{"Authorization": "Bearer " + oaiCred}, `{"model":"gpt-5.2","stream":true}`)
 	if code != http.StatusOK {
 		t.Fatalf("openai responses status = %d", code)
 	}
@@ -769,9 +783,11 @@ func TestDualBridgeProxyUsageAccountingAndSettleAllProviders(t *testing.T) {
 	// Chat: uncached 200k*2.5/1M ($0.50) + 500k*10/1M ($5.00) + 800k*0.625/1M ($0.50) = $6.00
 	// Responses: uncached 400k*2.5/1M ($1.00) + 100k*10/1M ($1.00) + 100k*0.625/1M ($0.0625) = $2.0625
 	assertNearUSD(t, oaiMeta.TotalUsage.CostUSD, 6.00+2.0625)
+}
 
-	// 3. Google Gemini streamGenerateContent?alt=sse.
-	code, _ = doProxyHTTP(t, srv.URL, "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", http.MethodPost, map[string]string{"x-goog-api-key": googCred}, `{"contents":[]}`)
+func assertGoogleAndSettlementAccounting(t *testing.T, proxy *DualBridgeProxy, srvURL, googCred string, budget *fakeBudgetPort) {
+	t.Helper()
+	code, _ := doProxyHTTP(t, srvURL, "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", map[string]string{"x-goog-api-key": googCred}, `{"contents":[]}`)
 	if code != http.StatusOK {
 		t.Fatalf("google sse status = %d", code)
 	}
@@ -802,7 +818,7 @@ func TestDualBridgeProxyPreflightBudgetExhaustedAndConcurrency(t *testing.T) {
 	budget := &fakeBudgetPort{canReserve: false}
 	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
 		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
 		},
 		Pricing:             testPricingTable(t),
 		Budget:              budget,
@@ -820,7 +836,7 @@ func TestDualBridgeProxyPreflightBudgetExhaustedAndConcurrency(t *testing.T) {
 	})
 
 	// 1. BudgetPort.CanReserve returns false -> 403 budget_exhausted before touching upstream.
-	code, body := doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
+	code, body := doProxyHTTP(t, srv.URL, "/v1/messages", map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
 	if code != http.StatusForbidden || decodeErrorCode(t, body) != "budget_exhausted" {
 		t.Fatalf("got (%d, %s), want 403 budget_exhausted", code, string(body))
 	}
@@ -832,11 +848,11 @@ func TestDualBridgeProxyPreflightBudgetExhaustedAndConcurrency(t *testing.T) {
 	budget.mu.Lock()
 	budget.canReserve = true
 	budget.mu.Unlock()
-	code, _ = doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
+	code, _ = doProxyHTTP(t, srv.URL, "/v1/messages", map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
 	if code != http.StatusOK {
 		t.Fatalf("first allowed request status = %d, want 200", code)
 	}
-	code, body = doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
+	code, body = doProxyHTTP(t, srv.URL, "/v1/messages", map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
 	if code != http.StatusForbidden || decodeErrorCode(t, body) != "budget_exhausted" {
 		t.Fatalf("second request after local MaxCostUSD exhausted = (%d, %s), want 403 budget_exhausted", code, string(body))
 	}
@@ -847,7 +863,47 @@ func TestDualBridgeProxyPreflightBudgetExhaustedAndConcurrency(t *testing.T) {
 
 func TestDualBridgeProxyMidStreamBudgetOverrun(t *testing.T) {
 	upstreamCancelled := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newBudgetOverrunUpstream(upstreamCancelled)
+	defer upstream.Close()
+
+	var overrunRunID atomic.Value
+	budget := &fakeBudgetPort{canReserve: true}
+	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
+		Providers: map[metering.Provider]ProviderUpstreamConfig{
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
+		},
+		Pricing: testPricingTable(t),
+		Budget:  budget,
+		OnBudgetOverrun: func(runID string) {
+			overrunRunID.Store(runID)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDualBridgeProxy: %v", err)
+	}
+	srv := httptest.NewServer(proxy.WriterHandler())
+	defer srv.Close()
+
+	cred := mustRegisterProxyRun(t, proxy, RunSpec{
+		RunID:         "overrun-run-1",
+		ReservationID: "res-overrun-1",
+		ClaimEpoch:    5,
+		Provider:      metering.ProviderAnthropic,
+		Models:        []string{"anthropic/claude-opus-4-6"},
+		Bridge:        BridgeWriter,
+		MaxTokens:     1003,
+	})
+
+	code, body := doProxyHTTP(t, srv.URL, "/v1/messages", map[string]string{"x-api-key": cred}, `{"model":"claude-opus-4-6","stream":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (SSE stream started)", code)
+	}
+	assertOverrunStreamAndCancellation(t, string(body), upstreamCancelled)
+	assertOverrunRecordedAndSettled(t, proxy, budget, &overrunRunID, srv.URL, cred)
+}
+
+func newBudgetOverrunUpstream(upstreamCancelled chan struct{}) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		fl, _ := w.(http.Flusher)
@@ -869,54 +925,25 @@ func TestDualBridgeProxyMidStreamBudgetOverrun(t *testing.T) {
 		case <-time.After(3 * time.Second):
 		}
 	}))
-	defer upstream.Close()
+}
 
-	var overrunRunID atomic.Value
-	budget := &fakeBudgetPort{canReserve: true}
-	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
-		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
-		},
-		Pricing: testPricingTable(t),
-		Budget:  budget,
-		OnBudgetOverrun: func(runID string) {
-			overrunRunID.Store(runID)
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewDualBridgeProxy: %v", err)
-	}
-	srv := httptest.NewServer(proxy.WriterHandler())
-	defer srv.Close()
-
-	cred, _ := proxy.Registry().Register(RunSpec{
-		RunID:         "overrun-run-1",
-		ReservationID: "res-overrun-1",
-		ClaimEpoch:    5,
-		Provider:      metering.ProviderAnthropic,
-		Models:        []string{"anthropic/claude-opus-4-6"},
-		Bridge:        BridgeWriter,
-		MaxTokens:     1003,
-	})
-
-	code, body := doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": cred}, `{"model":"claude-opus-4-6","stream":true}`)
-	if code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (SSE stream started)", code)
-	}
-	bodyStr := string(body)
+func assertOverrunStreamAndCancellation(t *testing.T, bodyStr string, upstreamCancelled <-chan struct{}) {
+	t.Helper()
 	if !strings.Contains(bodyStr, "12345678") {
 		t.Fatalf("expected first delta in stream, got %q", bodyStr)
 	}
 	if !strings.Contains(bodyStr, "event: error") || !strings.Contains(bodyStr, "budget_exhausted") {
 		t.Fatalf("expected SSE budget_exhausted error event, got %q", bodyStr)
 	}
-
 	select {
 	case <-upstreamCancelled:
 	case <-time.After(3 * time.Second):
 		t.Fatal("expected upstream request context to cancel on mid-stream budget overrun")
 	}
+}
 
+func assertOverrunRecordedAndSettled(t *testing.T, proxy *DualBridgeProxy, budget *fakeBudgetPort, overrunRunID *atomic.Value, srvURL, cred string) {
+	t.Helper()
 	if gotID, _ := overrunRunID.Load().(string); gotID != "overrun-run-1" {
 		t.Fatalf("OnBudgetOverrun got %q, want overrun-run-1", gotID)
 	}
@@ -939,7 +966,7 @@ func TestDualBridgeProxyMidStreamBudgetOverrun(t *testing.T) {
 	assertNearUSD(t, settled[0].ActualUSD, 0.01545)
 
 	// Subsequent request using revoked run credential returns 403 budget_exhausted.
-	code, nextBody := doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": cred}, `{"model":"claude-opus-4-6"}`)
+	code, nextBody := doProxyHTTP(t, srvURL, "/v1/messages", map[string]string{"x-api-key": cred}, `{"model":"claude-opus-4-6"}`)
 	if code != http.StatusForbidden || decodeErrorCode(t, nextBody) != "budget_exhausted" {
 		t.Fatalf("subsequent request after overrun = (%d, %s), want 403 budget_exhausted", code, string(nextBody))
 	}
@@ -949,7 +976,52 @@ func TestDualBridgeProxyMidStreamCancelAbortEstimation(t *testing.T) {
 	firstChunkDelivered := make(chan struct{})
 	upstreamCancelled := make(chan struct{})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newCancelAbortUpstream(firstChunkDelivered, upstreamCancelled)
+	defer upstream.Close()
+
+	budget := &fakeBudgetPort{canReserve: true}
+	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
+		Providers: map[metering.Provider]ProviderUpstreamConfig{
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
+		},
+		Pricing: testPricingTable(t),
+		Budget:  budget,
+	})
+	if err != nil {
+		t.Fatalf("NewDualBridgeProxy: %v", err)
+	}
+	srv := httptest.NewServer(proxy.WriterHandler())
+	defer srv.Close()
+
+	cred := mustRegisterProxyRun(t, proxy, RunSpec{
+		RunID:         "cancel-abort-run",
+		ReservationID: "res-cancel-1",
+		ClaimEpoch:    7,
+		Provider:      metering.ProviderAnthropic,
+		Models:        []string{"anthropic/claude-sonnet-4-6"},
+		Bridge:        BridgeWriter,
+	})
+
+	rest := streamSSEUntilMatchAndCancel(t, srv.URL, cred, firstChunkDelivered, func() {
+		if n := proxy.CancelRun("cancel-abort-run", "watchdog_abort"); n != 1 {
+			t.Fatalf("CancelRun cancelled %d active requests, want 1", n)
+		}
+	})
+	if !strings.Contains(rest, "event: error") || !strings.Contains(rest, "run_cancelled") {
+		t.Fatalf("expected SSE error event run_cancelled, got %q", rest)
+	}
+
+	select {
+	case <-upstreamCancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected upstream request cancelled after CancelRun")
+	}
+
+	assertCancelAbortSettled(t, proxy, budget)
+}
+
+func newCancelAbortUpstream(firstChunkDelivered, upstreamCancelled chan struct{}) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		fl, _ := w.(http.Flusher)
@@ -964,34 +1036,13 @@ func TestDualBridgeProxyMidStreamCancelAbortEstimation(t *testing.T) {
 		<-r.Context().Done()
 		close(upstreamCancelled)
 	}))
-	defer upstream.Close()
+}
 
-	budget := &fakeBudgetPort{canReserve: true}
-	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
-		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
-		},
-		Pricing: testPricingTable(t),
-		Budget:  budget,
-	})
-	if err != nil {
-		t.Fatalf("NewDualBridgeProxy: %v", err)
-	}
-	srv := httptest.NewServer(proxy.WriterHandler())
-	defer srv.Close()
-
-	cred, _ := proxy.Registry().Register(RunSpec{
-		RunID:         "cancel-abort-run",
-		ReservationID: "res-cancel-1",
-		ClaimEpoch:    7,
-		Provider:      metering.ProviderAnthropic,
-		Models:        []string{"anthropic/claude-sonnet-4-6"},
-		Bridge:        BridgeWriter,
-	})
-
+func streamSSEUntilMatchAndCancel(t *testing.T, srvURL, cred string, firstChunkDelivered <-chan struct{}, onMatch func()) string {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-6","stream":true}`))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srvURL+"/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-6","stream":true}`))
 	if err != nil {
 		t.Fatalf("NewRequestWithContext: %v", err)
 	}
@@ -1014,27 +1065,16 @@ func TestDualBridgeProxyMidStreamCancelAbortEstimation(t *testing.T) {
 			break
 		}
 	}
-
-	// Trigger active CancelFunc revocation mid-stream!
-	if n := proxy.CancelRun("cancel-abort-run", "watchdog_abort"); n != 1 {
-		t.Fatalf("CancelRun cancelled %d active requests, want 1", n)
-	}
-
+	onMatch()
 	rest, err := io.ReadAll(reader)
 	if err != nil {
 		t.Fatalf("expected clean SSE termination after error event, got ReadAll error: %v", err)
 	}
-	if !strings.Contains(string(rest), "event: error") || !strings.Contains(string(rest), "run_cancelled") {
-		t.Fatalf("expected SSE error event run_cancelled, got %q", string(rest))
-	}
+	return string(rest)
+}
 
-	select {
-	case <-upstreamCancelled:
-	case <-time.After(3 * time.Second):
-		t.Fatal("expected upstream request cancelled after CancelRun")
-	}
-
-	// Wait briefly for server handler post-proxy finalize/settlement to finish.
+func assertCancelAbortSettled(t *testing.T, proxy *DualBridgeProxy, budget *fakeBudgetPort) {
+	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	var meta RunMetadata
 	for time.Now().Before(deadline) {
@@ -1084,7 +1124,7 @@ func TestDualBridgeProxyPerRunConcurrencyLimit(t *testing.T) {
 
 	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
 		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
 		},
 		MaxConcurrentPerRun: 1,
 	})
@@ -1103,11 +1143,11 @@ func TestDualBridgeProxyPerRunConcurrencyLimit(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		firstCode, _ = doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
+		firstCode, _ = doProxyHTTP(t, srv.URL, "/v1/messages", map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
 	}()
 
 	<-inFlightEntered
-	secondCode, secondBody := doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
+	secondCode, secondBody := doProxyHTTP(t, srv.URL, "/v1/messages", map[string]string{"x-api-key": cred}, `{"model":"claude-sonnet-4-6"}`)
 	close(releaseFirst)
 	wg.Wait()
 
@@ -1223,7 +1263,7 @@ func TestDualBridgeProxyExplicitContentLengthRecordedBeforeClientEOF(t *testing.
 	budget := &fakeBudgetPort{canReserve: true}
 	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
 		Providers: map[metering.Provider]ProviderUpstreamConfig{
-			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anthropic_upstream"},
+			metering.ProviderAnthropic: {BaseURL: upstream.URL, APIKey: "dummy_anth"},
 		},
 		Pricing: testPricingTable(t),
 		Budget:  budget,
@@ -1240,7 +1280,7 @@ func TestDualBridgeProxyExplicitContentLengthRecordedBeforeClientEOF(t *testing.
 	})
 
 	for i := range 10 {
-		code, _ := doProxyHTTP(t, srv.URL, "/v1/messages", http.MethodPost, map[string]string{"x-api-key": cred}, `{"model":"claude-opus-4-6","stream":true}`)
+		code, _ := doProxyHTTP(t, srv.URL, "/v1/messages", map[string]string{"x-api-key": cred}, `{"model":"claude-opus-4-6","stream":true}`)
 		if code != http.StatusOK {
 			t.Fatalf("iter %d status = %d", i, code)
 		}

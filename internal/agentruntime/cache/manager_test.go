@@ -209,6 +209,20 @@ func assertPrepareRunMountsLifecycle(t *testing.T, ctx context.Context, mgr *GoC
 	if err != nil {
 		t.Fatalf("PrepareRunMounts() error = %v", err)
 	}
+	assertRunMountsAndLease(t, runMounts, lease, key, ephDir)
+	assertActiveLeasesCount(t, ctx, mgr, key, 1)
+
+	if err := lease.Release(); err != nil {
+		t.Fatalf("lease.Release() error = %v", err)
+	}
+	if err := lease.Release(); err != nil {
+		t.Fatalf("idempotent second lease.Release() error = %v", err)
+	}
+	assertActiveLeasesCount(t, ctx, mgr, key, 0)
+}
+
+func assertRunMountsAndLease(t *testing.T, runMounts RunCacheMounts, lease *VolumeLease, key CacheKey, ephDir string) {
+	t.Helper()
 	if !runMounts.GoModCache.ReadOnly || runMounts.EphemeralGoCache.ReadOnly {
 		t.Fatalf("expected GoModCache RO and EphemeralGoCache RW, got %+v", runMounts)
 	}
@@ -221,19 +235,13 @@ func assertPrepareRunMountsLifecycle(t *testing.T, ctx context.Context, mgr *GoC
 	if bm := lease.BaselineMounts(); !bm.GoModCache.ReadOnly || !bm.GoCache.ReadOnly {
 		t.Fatalf("expected RO baseline mounts on lease, got %+v", bm)
 	}
+}
+
+func assertActiveLeasesCount(t *testing.T, ctx context.Context, mgr *GoCacheManager, key CacheKey, want int) {
+	t.Helper()
 	info, err := mgr.VolumeInfo(ctx, key)
-	if err != nil || info.ActiveLeases != 1 {
-		t.Fatalf("expected ActiveLeases=1, got %+v err=%v", info, err)
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatalf("lease.Release() error = %v", err)
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatalf("idempotent second lease.Release() error = %v", err)
-	}
-	infoAfter, err := mgr.VolumeInfo(ctx, key)
-	if err != nil || infoAfter.ActiveLeases != 0 {
-		t.Fatalf("expected ActiveLeases=0 after release, got %+v err=%v", infoAfter, err)
+	if err != nil || info.ActiveLeases != want {
+		t.Fatalf("expected ActiveLeases=%d, got %+v err=%v", want, info, err)
 	}
 }
 

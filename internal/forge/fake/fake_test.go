@@ -334,18 +334,27 @@ func TestFakeForge_PullRequestCreateAndDuplicate422(t *testing.T) {
 		t.Fatalf("unexpected created PR: %+v", pr1)
 	}
 
+	assertFindOpenPRByHead(ctx, t, ff, repo, pr1.Number)
+	assertDuplicatePRPolicies(ctx, t, ff, repo, pr1.Number)
+}
+
+func assertFindOpenPRByHead(ctx context.Context, t *testing.T, ff *fake.FakeForge, repo forge.RepoID, wantPR int64) {
+	t.Helper()
 	found, err := ff.FindOpenPullRequestByHead(ctx, repo, "org:feat/x")
 	mustNoErr(t, "FindOpenPullRequestByHead org:feat/x", err)
-	if found == nil || found.Number != pr1.Number {
-		t.Fatalf("expected PR #%d for org:feat/x, got %+v", pr1.Number, found)
+	if found == nil || found.Number != wantPR {
+		t.Fatalf("expected PR #%d for org:feat/x, got %+v", wantPR, found)
 	}
 	foundOther, err := ff.FindOpenPullRequestByHead(ctx, repo, "fork:feat/x")
 	mustNoErr(t, "FindOpenPullRequestByHead fork:feat/x", err)
 	if foundOther != nil {
 		t.Fatalf("expected nil for fork:feat/x, got %+v", foundOther)
 	}
+}
 
-	_, err = ff.CreatePullRequest(ctx, repo, forge.CreatePRInput{Title: "Duplicate", Head: "org:feat/x", Base: "main"})
+func assertDuplicatePRPolicies(ctx context.Context, t *testing.T, ff *fake.FakeForge, repo forge.RepoID, wantPR int64) {
+	t.Helper()
+	_, err := ff.CreatePullRequest(ctx, repo, forge.CreatePRInput{Title: "Duplicate", Head: "org:feat/x", Base: "main"})
 	if !fake.IsStatus(err, 422) || !errors.Is(err, fake.ErrDuplicateOpenPR) || !errors.Is(err, fake.ErrUnprocessableEntity) {
 		t.Fatalf("expected 422 ErrDuplicateOpenPR, got %v", err)
 	}
@@ -353,14 +362,14 @@ func TestFakeForge_PullRequestCreateAndDuplicate422(t *testing.T) {
 	ff.SetDuplicatePRPolicy(fake.DuplicatePRReturnExisting)
 	prDup, err := ff.CreatePullRequest(ctx, repo, forge.CreatePRInput{Title: "Idempotent retry", Head: "feat/x", Base: "main"})
 	mustNoErr(t, "CreatePullRequest DuplicatePRReturnExisting", err)
-	if prDup.Number != pr1.Number {
-		t.Fatalf("expected existing PR #%d, got #%d", pr1.Number, prDup.Number)
+	if prDup.Number != wantPR {
+		t.Fatalf("expected existing PR #%d, got #%d", wantPR, prDup.Number)
 	}
 
 	ff.SetDuplicatePRPolicy(fake.DuplicatePRAllow)
 	pr2, err := ff.CreatePullRequest(ctx, repo, forge.CreatePRInput{Title: "Second target branch", Head: "feat/x", Base: "release"})
 	mustNoErr(t, "CreatePullRequest DuplicatePRAllow", err)
-	if pr2.Number == pr1.Number {
+	if pr2.Number == wantPR {
 		t.Fatalf("expected new PR under DuplicatePRAllow, got #%d", pr2.Number)
 	}
 }
