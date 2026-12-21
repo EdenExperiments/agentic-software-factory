@@ -8,14 +8,16 @@ excludeFiles:
 allow:
   depOnAnyVendor: true
 
-# Future Slice 2+ components (pkg/reviewengine, internal/reviewservice, cmd/*)
-# are added here as those directories are created; .golangci.yml depguard enforces all future Tier 0/1/2 boundaries ahead of time.
+# Slice 2/3 components (pkg/reviewengine, internal/reviewservice, cmd/reviewctl)
+# strictly enforce Tier 2 -> Tier 1 -> Tier 0 and factory <-> reviewservice isolation.
 components:
   # Tier 0: Pure Domain (Zero I/O)
   pkg_core:
     in: pkg/core/**
   pkg_agentspecs:
     in: pkg/agentspecs/**
+  pkg_reviewengine:
+    in: pkg/reviewengine/**
   pkg_secretclassifier:
     in: pkg/secretclassifier/**
 
@@ -34,12 +36,16 @@ components:
   # Tier 2: Services & Entrypoints
   internal_factory:
     in: internal/factory/**
+  internal_reviewservice:
+    in: internal/reviewservice/**
   internal_ingress:
     in: internal/ingress/**
   internal_ops:
     in: internal/ops/**
   cmd_factoryd:
     in: cmd/factoryd/**
+  cmd_reviewctl:
+    in: cmd/reviewctl/**
 
   # Tools
   tools_secretscan:
@@ -54,6 +60,11 @@ deps:
   pkg_agentspecs:
     mayDependOn:
       - pkg_agentspecs
+      - pkg_core
+      - pkg_secretclassifier
+  pkg_reviewengine:
+    mayDependOn:
+      - pkg_reviewengine
       - pkg_core
       - pkg_secretclassifier
 
@@ -85,17 +96,30 @@ deps:
       - pkg_core
       - pkg_secretclassifier
 
-  # Tier 2 dependencies (Tier 1 + Tier 0)
+  # Tier 2 dependencies (Tier 1 + Tier 0; factory <-> reviewservice forbidden)
   internal_factory:
     mayDependOn:
       - internal_factory
       - pkg_core
       - pkg_agentspecs
+      - pkg_reviewengine
       - pkg_secretclassifier
       - internal_agentruntime
       - internal_codeintel
       - internal_forge
       - internal_durable
+      - internal_llmproxy
+      - internal_ingress
+  internal_reviewservice:
+    mayDependOn:
+      - internal_reviewservice
+      - pkg_core
+      - pkg_agentspecs
+      - pkg_reviewengine
+      - pkg_secretclassifier
+      - internal_codeintel
+      - internal_durable
+      - internal_forge
       - internal_llmproxy
       - internal_ingress
   internal_ingress:
@@ -115,6 +139,7 @@ deps:
       - cmd_factoryd
       - pkg_core
       - pkg_agentspecs
+      - pkg_reviewengine
       - pkg_secretclassifier
       - internal_agentruntime
       - internal_codeintel
@@ -122,8 +147,23 @@ deps:
       - internal_durable
       - internal_llmproxy
       - internal_factory
+      - internal_reviewservice
       - internal_ingress
       - internal_ops
+  cmd_reviewctl:
+    mayDependOn:
+      - cmd_reviewctl
+      - pkg_core
+      - pkg_agentspecs
+      - pkg_reviewengine
+      - pkg_secretclassifier
+      - internal_agentruntime
+      - internal_codeintel
+      - internal_forge
+      - internal_durable
+      - internal_llmproxy
+      - internal_ops
+      - internal_reviewservice
 
   # Tools
   tools_secretscan:

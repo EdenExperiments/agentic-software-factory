@@ -10,6 +10,7 @@ import (
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable"
+	factoryreview "github.com/EdenExperiments/agentic-software-factory/internal/factory/review"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
 )
@@ -173,8 +174,10 @@ func dryBranchKey(repo forge.RepoID, branch string) string {
 }
 
 func (s *Service) publishConvergedEpisode(ctx context.Context, st *episodeState, payload episodeArtifactPayload) error {
-	if err := s.transitionTier0Passed(ctx, st); err != nil {
-		return err
+	if st.task.Status == workflow.StateTier0Gate {
+		if err := s.transitionTier0Passed(ctx, st); err != nil {
+			return err
+		}
 	}
 	if err := s.assertTaskPublishable(ctx, st.task.TaskID, st.args.ClaimEpoch); err != nil {
 		return err
@@ -196,6 +199,10 @@ func (s *Service) publishConvergedEpisode(ctx context.Context, st *episodeState,
 	if runID == "" {
 		runID = stringValue(st.task.ActiveRunID)
 	}
+	sameFamily := false
+	if st.lastVerdict != nil {
+		sameFamily = st.lastVerdict.SameFamily
+	}
 	prBody := BuildPRBody(PRBodyInput{
 		TaskID:         st.task.TaskID,
 		RunID:          runID,
@@ -212,6 +219,9 @@ func (s *Service) publishConvergedEpisode(ctx context.Context, st *episodeState,
 		Model:          st.modelRef,
 		ModelTier:      string(st.modelTier),
 		Attempts:       st.attemptsRun,
+		ReviewRounds:   st.reviewRounds,
+		SameFamily:     sameFamily,
+		Verdict:        st.lastVerdict,
 		PromptHash:     st.promptHash,
 		AddedTests:     payload.AddedTests,
 		SecretLiterals: slicesClone(st.runCreds),
@@ -226,6 +236,131 @@ func (s *Service) publishConvergedEpisode(ctx context.Context, st *episodeState,
 		return err
 	}
 	return nil
+}
+
+func (s *Service) publishDraftNeedsAttentionEpisode(
+	ctx context.Context,
+	st *episodeState,
+	payload episodeArtifactPayload,
+	res factoryreview.RoundResult,
+) error {
+	if err := s.assertTaskPublishable(ctx, st.task.TaskID, st.args.ClaimEpoch); err != nil {
+		return err
+	}
+	branchName := resolveTaskBranchName(&st.task, st.issue, st.contract)
+	baseBranch := resolveBaseBranchName(st.task, st.repoMeta)
+	pushedSHA, err := s.prepareAndPushCommit(ctx, st, payload, branchName, baseBranch)
+	if err != nil {
+		return s.handleEpisodeClassifiedError(ctx, st, err)
+	}
+
+	runID := st.currentRunID
+	if runID == "" {
+		runID = stringValue(st.task.ActiveRunID)
+	}
+	prBody := BuildPRBody(PRBodyInput{
+		TaskID:               st.task.TaskID,
+		RunID:                runID,
+		Repo:                 st.repo.String(),
+		IssueNumber:          st.issue.Number,
+		IssueTitle:           st.issue.Title,
+		Branch:               branchName,
+		BaseBranch:           baseBranch,
+		BaseSHA:              payload.BaseSHA,
+		HeadSHA:              pushedSHA,
+		Contract:             st.contract,
+		Gate:                 payload.GateReport,
+		Usage:                st.totalUsage,
+		Model:                st.modelRef,
+		ModelTier:            string(st.modelTier),
+		Attempts:             st.attemptsRun,
+		ReviewRounds:         st.reviewRounds,
+		SameFamily:           res.Verdict.SameFamily,
+		Verdict:              st.lastVerdict,
+		IsDraft:              true,
+		NeedsAttentionReason: res.Reason,
+		PromptHash:           st.promptHash,
+		AddedTests:           payload.AddedTests,
+		SecretLiterals:       slicesClone(st.runCreds),
+	})
+
+	pr, err := s.upsertDraftPullRequest(ctx, st, branchName, baseBranch, prBody)
+	if err != nil {
+		return s.handleEpisodeClassifiedError(ctx, st, err)
+	}
+
+	tr, err := workflow.Transition(st.task.Status, workflow.EventReviewNonConvergence, workflow.TransitionContext{
+		ClaimEpoch:  st.task.ClaimEpoch,
+		OriginLane:  st.task.OriginLane,
+		PendingLane: st.task.PendingLane,
+	})
+	if err != nil {
+		return err
+	}
+	updated, err := s.backend.TransitionTaskCAS(ctx, st.task.TaskID, st.task.ClaimEpoch, durable.TaskUpdate{
+		Status:           &tr.To,
+		PRNumber:         &pr.Number,
+		PRNodeID:         nonEmptyPtr(pr.NodeID),
+		BranchName:       &branchName,
+		BaseBranch:       &baseBranch,
+		ClearActiveRunID: true,
+	})
+	if err != nil {
+		return err
+	}
+	st.task = updated
+	s.syncIssueLabels(ctx, st.repo, st.issue.Number, tr.AddLabels, tr.RemoveLabels)
+	note := fmt.Sprintf("%s\n**Draft PR #%d (`%s`):** %s", statusMarker, pr.Number, workflow.LabelNeedsAttention, res.Reason)
+	_, _ = s.workTracker.UpsertMarkerComment(ctx, st.repo, st.issue.Number, statusMarker, note)
+	s.settleOrReleaseEpisodeBudget(ctx, st, false)
+	_, _ = s.backend.FailClaimCAS(ctx, st.args.ClaimID, st.task.ClaimEpoch)
+	_ = s.notifier.Notify(ctx, Notification{
+		Event:   NotifyEventNeedsAttention,
+		Repo:    st.args.Repo,
+		TaskID:  st.task.TaskID,
+		Issue:   st.issue.Number,
+		Title:   fmt.Sprintf("Review needs attention for %s#%d (Draft PR #%d)", st.args.Repo, st.issue.Number, pr.Number),
+		Message: res.Reason,
+	})
+	return nil
+}
+
+func (s *Service) upsertDraftPullRequest(
+	ctx context.Context,
+	st *episodeState,
+	branchName, baseBranch, prBody string,
+) (forge.PullRequest, error) {
+	headLookup := st.repo.Owner + ":" + branchName
+	existing, err := s.gitForge.FindOpenPullRequestByHead(ctx, st.repo, headLookup)
+	if err != nil {
+		return forge.PullRequest{}, classifyForgeError(err, "find open pull request")
+	}
+	prTitle := formatPRCommitTitle(st.contract, st.issue)
+	if existing == nil {
+		created, createErr := s.gitForge.CreatePullRequest(ctx, st.repo, forge.CreatePRInput{
+			Title: prTitle,
+			Body:  prBody,
+			Head:  branchName,
+			Base:  baseBranch,
+			Draft: true,
+		})
+		if createErr == nil {
+			return created, nil
+		}
+		if isForge422(createErr) {
+			if recovered, recErr := s.gitForge.FindOpenPullRequestByHead(ctx, st.repo, headLookup); recErr == nil && recovered != nil {
+				existing = recovered
+			} else {
+				return forge.PullRequest{}, createErr
+			}
+		} else {
+			return forge.PullRequest{}, classifyForgeError(createErr, "create draft pull request")
+		}
+	}
+	if updatedPR, updErr := s.gitForge.UpdatePullRequest(ctx, st.repo, existing.Number, &prTitle, &prBody, &baseBranch); updErr == nil {
+		return updatedPR, nil
+	}
+	return *existing, nil
 }
 
 func (s *Service) transitionTier0Passed(ctx context.Context, st *episodeState) error {

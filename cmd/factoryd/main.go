@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -193,7 +194,19 @@ func runDryRunDaemon(
 		return fmt.Errorf("init dry-run factory service: %w", err)
 	}
 
-	opsSrv, err := buildOpsServer(cfg, getenv, opsState, svc, auditLog, svc, budget, logger)
+	revStack, err := buildReviewServiceStack(reviewStackInput{
+		DaemonCfg: cfg,
+		Forge:     ff,
+		Tracker:   ff,
+		Budget:    budget,
+		Redactor:  classifier,
+		Logger:    logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	opsSrv, err := buildOpsServer(cfg, getenv, opsState, svc, auditLog, svc, revStack.svc, budget, logger)
 	if err != nil {
 		return err
 	}
@@ -202,6 +215,7 @@ func runDryRunDaemon(
 		"data_dir", dataDir,
 		"ops_listen_addr", cfg.Ops.ListenAddr,
 		"enrolled_repos", len(enabledEnrolledRepos(cfg.EnrolledRepos)),
+		"review_store_mode", revStack.storeMode,
 	)
 	emitStartupJSON(deps.stdout, opts.JSON, "dry_run", cfg.Ops.ListenAddr)
 
@@ -439,16 +453,25 @@ func runLiveDaemon(
 	}
 	defer shutdownProxyGracefully(llmDeps.proxy)
 
-	stack, err := initLiveFactoryStack(ctx, cfg, dirs, pools, opsDeps, llmDeps, rtDeps, getenv, logger)
+	stack, err := initLiveFactoryStack(ctx, cfg, dirs, pools, opsDeps, llmDeps, rtDeps, bootID, classifier, getenv, logger)
 	if err != nil {
 		return err
 	}
 	servers, err := initLiveServers(cfg, getenv, opsDeps, stack, logger)
 	if err != nil {
 		_ = stack.riverHost.StopAndCancel(context.Background())
+		if stack.reviewStack != nil && stack.reviewStack.riverHost != nil {
+			_ = stack.reviewStack.riverHost.StopAndCancel(context.Background())
+		}
 		return err
 	}
 
+	var reviewHost *durable.RiverHost
+	reviewMode := "none"
+	if stack.reviewStack != nil {
+		reviewHost = stack.reviewStack.riverHost
+		reviewMode = stack.reviewStack.storeMode
+	}
 	logger.InfoContext(ctx, "factoryd live daemon started",
 		"boot_id", bootID,
 		"data_dir", dirs.root,
@@ -457,10 +480,12 @@ func runLiveDaemon(
 		"untrusted_proxy_addr", llmDeps.proxy.UntrustedAddr(),
 		"enrolled_repos", len(enabledEnrolledRepos(cfg.EnrolledRepos)),
 		"webhook_enabled", servers.webhook != nil,
+		"review_store_mode", reviewMode,
+		"review_river_enabled", reviewHost != nil,
 	)
 	emitStartupJSON(deps.stdout, opts.JSON, "live", cfg.Ops.ListenAddr)
 
-	return superviseLiveServers(ctx, servers.ops, servers.poller, servers.webhook, stack.riverHost, opsDeps.opsState, logger)
+	return superviseLiveServers(ctx, servers.ops, servers.poller, servers.webhook, stack.riverHost, reviewHost, opsDeps.opsState, logger)
 }
 
 func shutdownProxyGracefully(proxy *llmproxy.DualBridgeProxy) {
@@ -470,9 +495,10 @@ func shutdownProxyGracefully(proxy *llmproxy.DualBridgeProxy) {
 }
 
 type liveFactoryStack struct {
-	ghClient  *github.Client
-	riverHost *durable.RiverHost
-	svc       *factory.Service
+	ghClient    *github.Client
+	riverHost   *durable.RiverHost
+	svc         *factory.Service
+	reviewStack *reviewStack
 }
 
 func initLiveFactoryStack(
@@ -483,6 +509,8 @@ func initLiveFactoryStack(
 	opsDeps *liveOpsDeps,
 	llmDeps *liveLLMDeps,
 	rtDeps *liveRuntimeDeps,
+	bootID string,
+	classifier *secretclassifier.Classifier,
 	getenv func(string) string,
 	logger *slog.Logger,
 ) (*liveFactoryStack, error) {
@@ -494,16 +522,67 @@ func initLiveFactoryStack(
 	if err != nil {
 		return nil, fmt.Errorf("init artifact store: %w", err)
 	}
+	revStack, err := buildReviewServiceStack(reviewStackInput{
+		DaemonCfg:               cfg,
+		ReviewPool:              pools.review,
+		LLM:                     llmDeps.directClient,
+		Forge:                   ghClient,
+		Tracker:                 ghClient,
+		Budget:                  opsDeps.budget,
+		Redactor:                classifier,
+		Logger:                  logger,
+		UseCommitStatusFallback: strings.EqualFold(cfg.GitHub.AuthMode, string(github.AuthModePAT)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	prePushReviewer, err := buildPrePushReviewer(revStack.svc)
+	if err != nil {
+		return nil, err
+	}
+	triageGate, err := buildTriageGate(llmDeps.directClient)
+	if err != nil {
+		return nil, err
+	}
 	workers := river.NewWorkers()
 	gcJob, err := initAndRegisterRetentionGC(cfg, dirs, pools, rtDeps.cacheMgr, rtDeps.dockerRunner, workers)
 	if err != nil {
 		return nil, err
 	}
+	periodicJobs := []*river.PeriodicJob{gcJob}
+
+	blockerWaker := &factoryBlockerWaker{}
+	var backendHolder atomic.Pointer[factory.PostgresBackend]
+	// Register sweeps workers before NewRiverHost so River snapshots all workers cleanly.
+	orphanReaperSuite, err := buildOrphanReaperAndRebaseSuite(bootID, opsDeps.slotLeaser, rtDeps.dockerRunner, ghClient, ghAuth.Token, &backendHolder)
+	if err != nil {
+		return nil, err
+	}
+	orphanJobs, err := registerSweepsOnWorkers(orphanReaperSuite, workers)
+	if err != nil {
+		return nil, fmt.Errorf("register sweeps workers: %w", err)
+	}
+	periodicJobs = append(periodicJobs, orphanJobs...)
+
+	taskAdapter := &sweepTaskAdapter{
+		pool:  pools.factory,
+		repos: enabledEnrolledRepos(cfg.EnrolledRepos),
+	}
+	taskSweepsSuite, err := buildTaskSweepsSuite(taskAdapter, &backendHolder, ghClient, ghClient, blockerWaker)
+	if err != nil {
+		return nil, err
+	}
+	taskSweepJobs, err := registerSweepsOnWorkers(taskSweepsSuite, workers)
+	if err != nil {
+		return nil, fmt.Errorf("register task sweeps workers: %w", err)
+	}
+	periodicJobs = append(periodicJobs, taskSweepJobs...)
+
 	riverHost, err := durable.NewRiverHost(pools.factory, durable.RiverHostConfig{
 		Schema:       durable.SchemaFactory,
 		Concurrency:  cfg.Concurrency,
 		Workers:      workers,
-		PeriodicJobs: []*river.PeriodicJob{gcJob},
+		PeriodicJobs: periodicJobs,
 		Logger:       logger,
 	})
 	if err != nil {
@@ -517,6 +596,9 @@ func initLiveFactoryStack(
 	if err != nil {
 		return nil, fmt.Errorf("init postgres backend: %w", err)
 	}
+	backendHolder.Store(backend)
+	taskAdapter.backend = backend
+
 	svc, err := factory.NewService(factory.ServiceConfig{
 		DaemonConfig:      cfg,
 		Backend:           backend,
@@ -532,6 +614,9 @@ func initLiveFactoryStack(
 		LLMTokenRegistry:  llmDeps.tokenReg,
 		LLMProxyWriterURL: ensureHTTPURL(cfg.LLMProxy.WriterListenAddr, llmproxy.DefaultWriterListenAddr),
 		LLMCompletion:     llmDeps.directClient,
+		ReviewPort:        revStack.svc,
+		PrePushReviewer:   prePushReviewer,
+		TriageGate:        triageGate,
 		GoCacheManager:    rtDeps.cacheMgr,
 		DataDir:           dirs.root,
 		Logger:            logger,
@@ -539,13 +624,20 @@ func initLiveFactoryStack(
 	if err != nil {
 		return nil, fmt.Errorf("init factory service: %w", err)
 	}
+	blockerWaker.SetService(svc)
 	if err := svc.RegisterWorkers(workers); err != nil {
 		return nil, fmt.Errorf("register factory workers: %w", err)
 	}
 	if err := riverHost.Start(ctx); err != nil {
 		return nil, fmt.Errorf("start river host: %w", err)
 	}
-	return &liveFactoryStack{ghClient: ghClient, riverHost: riverHost, svc: svc}, nil
+	if revStack.riverHost != nil {
+		if err := revStack.riverHost.Start(ctx); err != nil {
+			_ = riverHost.StopAndCancel(context.Background())
+			return nil, fmt.Errorf("start review river host: %w", err)
+		}
+	}
+	return &liveFactoryStack{ghClient: ghClient, riverHost: riverHost, svc: svc, reviewStack: revStack}, nil
 }
 
 type liveServers struct {
@@ -569,7 +661,11 @@ func initLiveServers(
 	if err != nil {
 		return nil, err
 	}
-	opsSrv, err := buildOpsServer(cfg, getenv, opsDeps.opsState, stack.riverHost, opsDeps.auditLog, stack.svc, opsDeps.budget, logger)
+	var revMetrics core.ReviewMetricsReader
+	if stack.reviewStack != nil {
+		revMetrics = stack.reviewStack.svc
+	}
+	opsSrv, err := buildOpsServer(cfg, getenv, opsDeps.opsState, stack.riverHost, opsDeps.auditLog, stack.svc, revMetrics, opsDeps.budget, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -977,6 +1073,7 @@ func buildOpsServer(
 	drainer ops.Drainer,
 	auditLog ops.AuditLogStore,
 	factoryMetrics core.FactoryMetricsReader,
+	reviewMetrics core.ReviewMetricsReader,
 	budgetMetrics ops.BudgetMetricsReader,
 	logger *slog.Logger,
 ) (*ops.Server, error) {
@@ -991,6 +1088,7 @@ func buildOpsServer(
 		Drainer:        drainer,
 		AuditLog:       auditLog,
 		FactoryMetrics: factoryMetrics,
+		ReviewMetrics:  reviewMetrics,
 		BudgetMetrics:  budgetMetrics,
 		Logger:         logger,
 	})
@@ -1006,6 +1104,7 @@ func superviseLiveServers(
 	poller *ingress.Poller,
 	webhookSrv *http.Server,
 	riverHost *durable.RiverHost,
+	reviewRiverHost *durable.RiverHost,
 	opsState core.OpsStatePort,
 	logger *slog.Logger,
 ) error {
@@ -1062,6 +1161,14 @@ func superviseLiveServers(
 		shutCtx, shutCancel := context.WithTimeout(drainCtx, defaultHTTPShutdownTO)
 		_ = webhookSrv.Shutdown(shutCtx)
 		shutCancel()
+	}
+	if reviewRiverHost != nil {
+		if err := reviewRiverHost.StopAndDrain(drainCtx); err != nil {
+			logger.Warn("review river host drain error", "error", err)
+			if runErr == nil {
+				runErr = err
+			}
+		}
 	}
 	if err := riverHost.StopAndDrain(drainCtx); err != nil {
 		logger.Warn("river host drain error", "error", err)

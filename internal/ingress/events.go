@@ -42,6 +42,7 @@ const (
 	EventCheckRunCompleted             EventType = "check_run.completed"
 	EventCommitStatusUpdated           EventType = "commit_status.updated"
 	EventMergeableStateUpdated         EventType = "mergeable_state.updated"
+	EventSlashCommand                  EventType = "slash_command"
 )
 
 // DomainEvent is the normalized event emitted by both the 3+1 conditional poller
@@ -66,6 +67,7 @@ type DomainEvent struct {
 	ReviewState       string              `json:"review_state,omitempty"`
 	CommentID         int64               `json:"comment_id,omitempty"`
 	CommentBody       string              `json:"comment_body,omitempty"`
+	Command           *SlashCommand       `json:"command,omitempty"`
 	OccurredAt        time.Time           `json:"occurred_at"`
 	Issue             *forge.Issue        `json:"issue,omitempty"`
 	PullRequest       *forge.PullRequest  `json:"pull_request,omitempty"`

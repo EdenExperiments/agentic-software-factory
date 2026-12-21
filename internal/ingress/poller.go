@@ -28,6 +28,8 @@ type PollerConfig struct {
 	ETagCache          ETagCacheStore
 	ProcessedEvents    ProcessedEventStore
 	Sink               EventSink
+	CommandSink        SlashCommandSink
+	Permissions        PermissionChecker
 	Wakeup             BlockedTaskWakeup
 	Tracker            TrackerStateReader
 	Clock              core.Clock
@@ -46,6 +48,8 @@ type Poller struct {
 	etagCache          ETagCacheStore
 	processedEvents    ProcessedEventStore
 	sink               EventSink
+	commandSink        SlashCommandSink
+	permissions        PermissionChecker
 	wakeup             BlockedTaskWakeup
 	tracker            TrackerStateReader
 	clock              core.Clock
@@ -74,6 +78,8 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 		etagCache:          cfg.ETagCache,
 		processedEvents:    cfg.ProcessedEvents,
 		sink:               cfg.Sink,
+		commandSink:        cfg.CommandSink,
+		permissions:        cfg.Permissions,
 		wakeup:             cfg.Wakeup,
 		tracker:            cfg.Tracker,
 		clock:              cfg.Clock,
@@ -484,8 +490,14 @@ func (p *Poller) processComment(ctx context.Context, repo forge.RepoID, c forge.
 		OccurredAt:  c.UpdatedAt,
 		Comment:     &c,
 	}
+	if err := attachAuthorizedCommand(ctx, p.permissions, &ev); err != nil {
+		return fmt.Errorf("authorize slash command: %w", err)
+	}
 	if err := p.sink.Emit(ctx, ev); err != nil {
 		return fmt.Errorf("emit comment event: %w", err)
+	}
+	if err := dispatchCommandSink(ctx, p.commandSink, ev.Command); err != nil {
+		return fmt.Errorf("dispatch slash command: %w", err)
 	}
 	return nil
 }

@@ -8,8 +8,10 @@ import (
 	"strings"
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory/gate"
+	factoryreview "github.com/EdenExperiments/agentic-software-factory/internal/factory/review"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/reviewengine"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
 
@@ -30,28 +32,31 @@ type ACEvidence struct {
 
 // PRBodyInput provides all deterministic inputs used to render the Slice-2 Ready PR Body.
 type PRBodyInput struct {
-	TaskID         string
-	RunID          string
-	Repo           string
-	IssueNumber    int64
-	IssueTitle     string
-	Branch         string
-	BaseBranch     string
-	BaseSHA        string
-	HeadSHA        string
-	Contract       *workflow.TaskContract
-	Gate           gate.GateReport
-	Usage          core.LLMUsage
-	Model          string
-	ModelTier      string
-	Attempts       int
-	ReviewRounds   int
-	SameFamily     bool
-	PromptHash     string
-	Risk           *RiskAssessment
-	ACEvidenceMap  map[string]ACEvidence
-	AddedTests     []string
-	SecretLiterals []string
+	TaskID               string
+	RunID                string
+	Repo                 string
+	IssueNumber          int64
+	IssueTitle           string
+	Branch               string
+	BaseBranch           string
+	BaseSHA              string
+	HeadSHA              string
+	Contract             *workflow.TaskContract
+	Gate                 gate.GateReport
+	Usage                core.LLMUsage
+	Model                string
+	ModelTier            string
+	Attempts             int
+	ReviewRounds         int
+	SameFamily           bool
+	PromptHash           string
+	Risk                 *RiskAssessment
+	ACEvidenceMap        map[string]ACEvidence
+	AddedTests           []string
+	SecretLiterals       []string
+	Verdict              *reviewengine.ReviewVerdict
+	IsDraft              bool
+	NeedsAttentionReason string
 }
 
 // ComputeDeterministicRisk computes a 0..100 change_risk tier and trigger list
@@ -187,6 +192,13 @@ func writePRHeader(b *strings.Builder, in PRBodyInput) {
 			fmt.Fprintf(b, " — %s", sanitizeTableCell(title))
 		}
 		b.WriteString("\n\n")
+	}
+	if in.IsDraft {
+		reason := strings.TrimSpace(in.NeedsAttentionReason)
+		if reason == "" {
+			reason = "Review loop halted without convergence; manual attention required."
+		}
+		fmt.Fprintf(b, "> [!CAUTION]\n> **Draft PR (`%s`):** %s\n\n", workflow.LabelNeedsAttention, sanitizeTableCell(reason))
 	}
 	fmt.Fprintf(b, "- **Task:** `%s` | **Run:** `%s`\n", fallbackVal(in.TaskID, "n/a"), fallbackVal(in.RunID, "n/a"))
 	fmt.Fprintf(b, "- **Branch:** `%s` → `%s` (`%s` → `%s`)\n\n",
@@ -426,6 +438,13 @@ func writeCostReceiptSection(b *strings.Builder, in PRBodyInput) {
 		in.Usage.InputTokens, in.Usage.OutputTokens, in.Usage.CacheReadTokens, in.Usage.CacheWriteTokens)
 	fmt.Fprintf(b, "- **Prompt Cache:** hit=`%.1f%%`, cache_write_ratio=`%.2f` | **Total Cost:** `$%.4f`\n",
 		hitPct, writeRatio, in.Usage.CostUSD)
+	if in.Verdict != nil {
+		b.WriteByte('\n')
+		b.WriteString(factoryreview.RenderCostBreakdownMarkdown(in.Usage, in.Verdict))
+		b.WriteString("\n\n")
+		b.WriteString(factoryreview.RenderVerdictSummaryMarkdown(*in.Verdict, max(1, rounds)))
+		b.WriteByte('\n')
+	}
 }
 
 func computeCacheMetrics(u core.LLMUsage) (hitPct, writeRatio float64) {

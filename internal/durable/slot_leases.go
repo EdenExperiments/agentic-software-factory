@@ -24,8 +24,30 @@ const (
 
 const slotLeasesAdvisoryKey = "ops:slot_leases"
 
-// ErrLeaseNotFound indicates no active slot lease exists for the given run_id.
-var ErrLeaseNotFound = errors.New("active slot lease not found")
+var (
+	// ErrLeaseNotFound indicates no active slot lease exists for the given run_id.
+	ErrLeaseNotFound = errors.New("active slot lease not found")
+	// ErrBootIDMismatch indicates an active slot lease belongs to a different daemon_boot_id.
+	ErrBootIDMismatch = errors.New("slot lease daemon_boot_id mismatch")
+)
+
+// BootIDMismatchError records the expected and observed daemon_boot_id for a run's slot leases.
+type BootIDMismatchError struct {
+	RunID          string
+	ExpectedBootID string
+	ActualBootIDs  []string
+}
+
+// Error implements the error interface.
+func (e *BootIDMismatchError) Error() string {
+	return fmt.Sprintf("%s for run %q: expected boot_id %q, actual %v",
+		ErrBootIDMismatch, e.RunID, e.ExpectedBootID, e.ActualBootIDs)
+}
+
+// Is allows errors.Is(err, ErrBootIDMismatch) matching.
+func (e *BootIDMismatchError) Is(target error) bool {
+	return target == ErrBootIDMismatch
+}
 
 // SlotLeaseConfig configures SlotLeaseManager defaults and boot identity.
 type SlotLeaseConfig struct {
@@ -770,4 +792,124 @@ func (m *SlotLeaseManager) SweepStaleBootLeases(ctx context.Context, currentBoot
 		m.notifyWaiters(extraRuns)
 	}
 	return deleted, nil
+}
+
+// ListStaleBootLeases returns leases whose daemon_boot_id differs from currentBootID
+// or whose expires_at has elapsed without deleting them, grouped deterministically
+// by (daemon_boot_id, run_id) so recovery sweeps can inspect orphaned runs before reaping.
+func (m *SlotLeaseManager) ListStaleBootLeases(ctx context.Context, currentBootID string) ([]SlotLease, error) {
+	if strings.TrimSpace(currentBootID) == "" {
+		return nil, errors.New("currentBootID must not be empty")
+	}
+	rows, err := m.pool.Query(ctx, `
+		SELECT slot_key, run_id, daemon_boot_id, acquired_at, expires_at
+		FROM ops.slot_leases
+		WHERE daemon_boot_id <> $1 OR expires_at <= now()
+		ORDER BY daemon_boot_id ASC, run_id ASC, slot_key ASC
+	`, currentBootID)
+	if err != nil {
+		return nil, fmt.Errorf("query stale slot leases: %w", err)
+	}
+	defer rows.Close()
+
+	return collectGroupedLeases(rows)
+}
+
+// VerifyRunBootID confirms that runID holds unexpired slot lease(s) owned exclusively
+// by expectedBootID. It returns ErrLeaseNotFound when no active lease exists, or
+// *BootIDMismatchError (matching ErrBootIDMismatch) if owned by another boot ID.
+func (m *SlotLeaseManager) VerifyRunBootID(ctx context.Context, runID, expectedBootID string) error {
+	if strings.TrimSpace(runID) == "" {
+		return errors.New("run_id must not be empty")
+	}
+	if strings.TrimSpace(expectedBootID) == "" {
+		return errors.New("expectedBootID must not be empty")
+	}
+	rows, err := m.pool.Query(ctx, `
+		SELECT DISTINCT daemon_boot_id
+		FROM ops.slot_leases
+		WHERE run_id = $1 AND expires_at > now()
+		ORDER BY daemon_boot_id ASC
+	`, runID)
+	if err != nil {
+		return fmt.Errorf("verify slot lease boot_id for %q: %w", runID, err)
+	}
+	defer rows.Close()
+
+	var bootIDs []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return fmt.Errorf("scan slot lease boot_id for %q: %w", runID, scanErr)
+		}
+		bootIDs = append(bootIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate slot lease boot_id for %q: %w", runID, err)
+	}
+	if len(bootIDs) == 0 {
+		return ErrLeaseNotFound
+	}
+	if len(bootIDs) == 1 && bootIDs[0] == expectedBootID {
+		return nil
+	}
+	return &BootIDMismatchError{
+		RunID:          runID,
+		ExpectedBootID: expectedBootID,
+		ActualBootIDs:  bootIDs,
+	}
+}
+
+type leaseGroupKey struct {
+	bootID string
+	runID  string
+}
+
+func collectGroupedLeases(rows pgx.Rows) ([]SlotLease, error) {
+	var leases []SlotLease
+	indexByKey := make(map[leaseGroupKey]int)
+
+	for rows.Next() {
+		var slotKey, runID, bootID string
+		var acquiredAt, expiresAt time.Time
+		if scanErr := rows.Scan(&slotKey, &runID, &bootID, &acquiredAt, &expiresAt); scanErr != nil {
+			return nil, fmt.Errorf("scan stale slot lease: %w", scanErr)
+		}
+		key := leaseGroupKey{bootID: bootID, runID: runID}
+		idx, exists := indexByKey[key]
+		if !exists {
+			idx = len(leases)
+			indexByKey[key] = idx
+			leases = append(leases, SlotLease{
+				RunID:        runID,
+				DaemonBootID: bootID,
+				AcquiredAt:   acquiredAt,
+				ExpiresAt:    expiresAt,
+			})
+		}
+		applySlotRowToLease(&leases[idx], slotKey, acquiredAt, expiresAt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate stale slot leases: %w", err)
+	}
+	return leases, nil
+}
+
+func applySlotRowToLease(lease *SlotLease, slotKey string, acquiredAt, expiresAt time.Time) {
+	if acquiredAt.Before(lease.AcquiredAt) {
+		lease.AcquiredAt = acquiredAt
+	}
+	if expiresAt.Before(lease.ExpiresAt) {
+		lease.ExpiresAt = expiresAt
+	}
+	if strings.HasPrefix(slotKey, "container:") {
+		lease.ContainerSlotKey = slotKey
+		return
+	}
+	if rest, ok := strings.CutPrefix(slotKey, "repo:"); ok {
+		lease.RepoSlotKey = slotKey
+		if lastColon := strings.LastIndexByte(rest, ':'); lastColon > 0 {
+			lease.Repo = rest[:lastColon]
+		}
+	}
 }

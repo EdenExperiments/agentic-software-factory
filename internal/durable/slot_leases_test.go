@@ -104,6 +104,15 @@ func verifySlotMethodValidation(ctx context.Context, t *testing.T, mgr *durable.
 	if _, err := mgr.SweepStaleBootLeases(ctx, " "); err == nil {
 		t.Fatal("expected error for empty currentBootID")
 	}
+	if _, err := mgr.ListStaleBootLeases(ctx, " "); err == nil {
+		t.Fatal("expected error for empty currentBootID in ListStaleBootLeases")
+	}
+	if err := mgr.VerifyRunBootID(ctx, " ", "b1"); err == nil {
+		t.Fatal("expected error for empty runID in VerifyRunBootID")
+	}
+	if err := mgr.VerifyRunBootID(ctx, "r1", " "); err == nil {
+		t.Fatal("expected error for empty expectedBootID in VerifyRunBootID")
+	}
 	cancelledCtx, cancelFn := context.WithCancel(ctx)
 	cancelFn()
 	if _, err := mgr.AcquireDualSlot(cancelledCtx, durable.SlotAcquireRequest{RunID: "r1", Repo: "org/r"}); !errors.Is(err, context.Canceled) {
@@ -392,17 +401,61 @@ func verifyBootSweep(ctx context.Context, t *testing.T, opsPool *pgxpool.Pool, m
 		INSERT INTO ops.slot_leases (slot_key, run_id, daemon_boot_id, expires_at)
 		VALUES
 			('container:1', 'current-boot-run', 'boot-new', now() + interval '1 minute'),
-			('repo:org/keep:0', 'current-boot-run', 'boot-new', now() + interval '1 minute')
+			('repo:org/keep:0', 'current-boot-run', 'boot-new', now() + interval '1 minute'),
+			('container:2', 'expired-same-boot', 'boot-new', now() - interval '10 seconds')
 	`); err != nil {
-		t.Fatalf("seed boot-new lease: %v", err)
+		t.Fatalf("seed boot-new leases: %v", err)
+	}
+
+	// VerifyRunBootID: active matching boot succeeds, wrong boot returns BootIDMismatchError,
+	// expired or missing run returns ErrLeaseNotFound.
+	if err := mgr.VerifyRunBootID(ctx, "current-boot-run", "boot-new"); err != nil {
+		t.Fatalf("VerifyRunBootID matching boot failed: %v", err)
+	}
+	err := mgr.VerifyRunBootID(ctx, "current-boot-run", "boot-other")
+	if !errors.Is(err, durable.ErrBootIDMismatch) {
+		t.Fatalf("expected ErrBootIDMismatch, got %v", err)
+	}
+	var mismatchErr *durable.BootIDMismatchError
+	if !errors.As(err, &mismatchErr) || len(mismatchErr.ActualBootIDs) != 1 || mismatchErr.ActualBootIDs[0] != "boot-new" {
+		t.Fatalf("unexpected BootIDMismatchError payload: %+v", mismatchErr)
+	}
+	if err := mgr.VerifyRunBootID(ctx, "expired-same-boot", "boot-new"); !errors.Is(err, durable.ErrLeaseNotFound) {
+		t.Fatalf("expected ErrLeaseNotFound for expired lease, got %v", err)
+	}
+	if err := mgr.VerifyRunBootID(ctx, "does-not-exist", "boot-new"); !errors.Is(err, durable.ErrLeaseNotFound) {
+		t.Fatalf("expected ErrLeaseNotFound for missing lease, got %v", err)
+	}
+
+	// ListStaleBootLeases inspects orphaned/expired leases without deleting them.
+	stale, err := mgr.ListStaleBootLeases(ctx, "boot-new")
+	if err != nil {
+		t.Fatalf("ListStaleBootLeases: %v", err)
+	}
+	if len(stale) != 2 {
+		t.Fatalf("expected 2 grouped stale runs (expired-same-boot + ttl-waiter), got %d: %+v", len(stale), stale)
+	}
+	if stale[0].RunID != "expired-same-boot" || stale[0].DaemonBootID != "boot-new" || stale[0].ContainerSlotKey != "container:2" || stale[0].RepoSlotKey != "" {
+		t.Fatalf("unexpected stale[0]: %+v", stale[0])
+	}
+	if stale[1].RunID != "ttl-waiter" || stale[1].DaemonBootID != "boot-old" || stale[1].ContainerSlotKey != "container:0" || stale[1].RepoSlotKey != "repo:org/ttl:0" || stale[1].Repo != "org/ttl" {
+		t.Fatalf("unexpected stale[1]: %+v", stale[1])
 	}
 
 	deleted, err := mgr.SweepStaleBootLeases(ctx, "boot-new")
 	if err != nil {
 		t.Fatalf("SweepStaleBootLeases: %v", err)
 	}
-	if deleted != 2 {
-		t.Fatalf("expected 2 stale boot-old rows swept, got %d", deleted)
+	if deleted != 3 {
+		t.Fatalf("expected 3 stale rows swept (2 boot-old + 1 expired), got %d", deleted)
+	}
+
+	remainingStale, err := mgr.ListStaleBootLeases(ctx, "boot-new")
+	if err != nil {
+		t.Fatalf("ListStaleBootLeases after sweep: %v", err)
+	}
+	if len(remainingStale) != 0 {
+		t.Fatalf("expected 0 stale leases after sweep, got %+v", remainingStale)
 	}
 
 	var remaining int

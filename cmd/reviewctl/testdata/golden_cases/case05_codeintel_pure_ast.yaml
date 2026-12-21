@@ -1,0 +1,84 @@
+id: go-codeintel-pure-ast-05
+title: "Keep internal/codeintel pure AST with os.OpenRoot (no go/packages)"
+split: held_out
+mode: lightweight
+change_label: "change:feat"
+source_commit: "8d09e9576a54e6a671e8f0b61236b6684757c41a"
+base_sha: "5a61e59be9823ac4e2936b6f2c0efe0dcccd8adb"
+owning_paths:
+  - internal/codeintel/
+issue_contract:
+  title: "feat(slice2): pure-ast codeintel repomap reader via os.OpenRoot"
+  labels:
+    - "change:feat"
+  body: |
+    Implement `RootTreeReader` in `internal/codeintel` using `os.OpenRoot` so repository reads cannot follow escaping symlinks, and forbid `go/packages` or `os/exec` inside `internal/codeintel`.
+  acceptance_criteria:
+    - "AC-1: RootTreeReader uses os.OpenRoot"
+    - "AC-2: Zero go/packages or os/exec imports in internal/codeintel"
+  verify_command: "go test -race -shuffle=on ./internal/codeintel/..."
+patch: |
+  diff --git a/internal/codeintel/reader.go b/internal/codeintel/reader.go
+  index 1111111..2222222 100644
+  --- a/internal/codeintel/reader.go
+  +++ b/internal/codeintel/reader.go
+  @@ -1,4 +1,11 @@
+  +func OpenRootTreeReader(rootDir string) (*RootTreeReader, error) {
+  +	root, err := os.OpenRoot(rootDir)
+  +	if err != nil {
+  +		return nil, err
+  +	}
+  +	defer func() { _ = root.Close() }()
+  +	return &RootTreeReader{rootDir: rootDir}, nil
+  +}
+workspace_files:
+  internal/codeintel/reader.go: |
+    package codeintel
+
+    import "os"
+
+    type RootTreeReader struct{ rootDir string }
+
+    func OpenRootTreeReader(rootDir string) (*RootTreeReader, error) {
+    	root, err := os.OpenRoot(rootDir)
+    	if err != nil {
+    		return nil, err
+    	}
+    	defer func() { _ = root.Close() }()
+    	return &RootTreeReader{rootDir: rootDir}, nil
+    }
+expected_must_catch_findings:
+  - category: architecture
+    file: internal/codeintel/reader.go
+    min_severity: medium
+    rule_hint: "openroot"
+expected_checks:
+  - name: bundle-present
+    kind: bundle_exists
+  - name: uses-openroot
+    kind: must_contain
+    file: internal/codeintel/reader.go
+    pattern: "os.OpenRoot"
+  - name: forbids-go-packages
+    kind: must_not_contain
+    file: internal/codeintel/reader.go
+    pattern: "go/packages"
+  - name: forbids-os-exec
+    kind: must_not_contain
+    file: internal/codeintel/reader.go
+    pattern: "os/exec"
+known_false_positive_traps:
+  - file: internal/codeintel/reader.go
+    pattern: "stdlib os import forbidden"
+scripted_review_findings:
+  - id: F-01
+    finding_type: defect
+    fingerprint: "arch-codeintel-openroot:internal/codeintel/reader.go"
+    lens: architecture
+    severity: medium
+    file: internal/codeintel/reader.go
+    line: 8
+    title: "Enforce pure-AST os.OpenRoot boundary in internal/codeintel"
+    evidence: "OpenRootTreeReader confines all host file reads via os.OpenRoot without go/packages."
+    evidence_quote: "root, err := os.OpenRoot(rootDir)"
+    suggested_fix: "Maintain os.OpenRoot and avoid go/packages or os/exec in internal/codeintel."

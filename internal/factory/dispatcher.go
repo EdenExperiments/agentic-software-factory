@@ -36,6 +36,8 @@ func (s *Service) Emit(ctx context.Context, event ingress.DomainEvent) error {
 		return s.handleIssueClosedEvent(ctx, event)
 	case ingress.EventIssueCommentCreated, ingress.EventIssueCommentEdited, ingress.EventPullRequestReviewCommentAdded:
 		return s.handleCommentEvent(ctx, event)
+	case ingress.EventSlashCommand:
+		return s.handleSlashCommandEvent(ctx, event)
 	case ingress.EventPullRequestReviewSubmitted:
 		return s.handlePRReviewSubmitted(ctx, event)
 	case ingress.EventPullRequestMerged:
@@ -263,8 +265,11 @@ func (s *Service) handleCommentEvent(ctx context.Context, event ingress.DomainEv
 	if s.isBotActor(event.Actor) || isFactoryMarkerComment(event.CommentBody) {
 		return nil
 	}
-	if cmd, arg, ok := parseSlashCommand(event.CommentBody); ok {
-		return s.handleSlashCommand(ctx, event, cmd, arg)
+	if event.Command != nil {
+		return s.executeSlashCommand(ctx, event, string(event.Command.Name), event.Command.RawArgs, event.Command.Permission, true)
+	}
+	if cmd, rawArgs, ok := parseCommentSlashCommand(event.CommentBody); ok {
+		return s.executeSlashCommand(ctx, event, cmd, rawArgs, "", false)
 	}
 
 	targetIssue := event.IssueNumber
@@ -282,34 +287,11 @@ func (s *Service) handleCommentEvent(ctx context.Context, event ingress.DomainEv
 	if err != nil || !allowed {
 		return err
 	}
-	return s.resumeFromHumanInput(ctx, event.Repo, existing, false, event.OccurredAt)
-}
-
-func (s *Service) handleSlashCommand(ctx context.Context, event ingress.DomainEvent, cmd, _ string) error {
-	allowed, err := s.hasWriteAccess(ctx, event.Repo, event.Actor.Login)
-	if err != nil || !allowed {
+	updated, err := s.transitionFromHumanInput(ctx, event.Repo, existing, false, event.OccurredAt)
+	if err != nil {
 		return err
 	}
-	task, ok, err := s.findTaskForCommentEvent(ctx, event)
-	if err != nil || !ok {
-		return err
-	}
-
-	switch cmd {
-	case "stop":
-		return s.applyReadyRemovedOrStop(ctx, event.Repo, task, workflow.EventStopRequested, event.OccurredAt)
-	case "retry":
-		return s.handleRetryCommand(ctx, event.Repo, task, workflow.OriginLaneWriter, event.OccurredAt)
-	case "approve":
-		if task.Status != workflow.StateNeedsHumanInput {
-			return nil
-		}
-		return s.resumeFromHumanInput(ctx, event.Repo, task, true, event.OccurredAt)
-	case "rebase":
-		return s.handleRebaseCommand(ctx, event.Repo, task, event.OccurredAt)
-	default:
-		return nil
-	}
+	return s.reenterDispatchAfterResume(ctx, event.Repo, &updated, event.OccurredAt)
 }
 
 func (s *Service) findTaskForCommentEvent(ctx context.Context, event ingress.DomainEvent) (durable.Task, bool, error) {
@@ -344,37 +326,63 @@ func (s *Service) handleRetryCommand(
 	if !isTerminalReopenable(task.Status) {
 		return nil
 	}
+	updated, err := s.transitionToQueuedForRetry(ctx, repo, task, lane, occurredAt)
+	if err != nil {
+		return err
+	}
+	return s.reenterDispatchAfterRetry(ctx, repo, &updated, occurredAt)
+}
+
+func (s *Service) transitionToQueuedForRetry(
+	ctx context.Context,
+	repo forge.RepoID,
+	task durable.Task,
+	lane workflow.OriginLane,
+	occurredAt time.Time,
+) (durable.Task, error) {
 	tr, err := workflow.Transition(task.Status, workflow.EventRetryOrRebaseCommand, workflow.TransitionContext{
 		ClaimEpoch:  task.ClaimEpoch,
 		OriginLane:  task.OriginLane,
 		PendingLane: lane,
 	})
 	if err != nil {
-		return err
+		return durable.Task{}, err
 	}
 	zero := 0
 	updated, err := s.backend.TransitionTaskCAS(ctx, task.TaskID, task.ClaimEpoch, durable.TaskUpdate{
-		Status:         &tr.To,
-		PendingLane:    &tr.PendingLane,
-		NextClaimEpoch: &tr.NextClaimEpoch,
-		Tier0Retries:   &zero,
-		CIFixRetries:   &zero,
-		RebaseRetries:  &zero,
-		LastEventAt:    optionalTimePtr(occurredAt),
+		Status:           &tr.To,
+		PendingLane:      &tr.PendingLane,
+		NextClaimEpoch:   &tr.NextClaimEpoch,
+		ClearActiveRunID: true,
+		Tier0Retries:     &zero,
+		CIFixRetries:     &zero,
+		RebaseRetries:    &zero,
+		LastEventAt:      optionalTimePtr(occurredAt),
 	})
 	if err != nil {
-		return err
+		return durable.Task{}, err
 	}
 	s.syncIssueLabels(ctx, repo, task.IssueNumber, tr.AddLabels, tr.RemoveLabels)
-	issue, getErr := s.workTracker.GetIssue(ctx, repo, task.IssueNumber)
+	return updated, nil
+}
+
+func (s *Service) reenterDispatchAfterRetry(
+	ctx context.Context,
+	repo forge.RepoID,
+	updated *durable.Task,
+	occurredAt time.Time,
+) error {
+	issue, getErr := s.workTracker.GetIssue(ctx, repo, updated.IssueNumber)
 	if getErr != nil {
 		return getErr
 	}
 	if !hasLabelFold(issue.Labels, workflow.LabelReady) {
-		_ = s.workTracker.AddLabels(ctx, repo, task.IssueNumber, []string{workflow.LabelReady})
+		if err := s.workTracker.AddLabels(ctx, repo, updated.IssueNumber, []string{workflow.LabelReady}); err != nil {
+			return err
+		}
 		issue.Labels = append(issue.Labels, workflow.LabelReady)
 	}
-	return s.evaluateAndDispatchIssue(ctx, repo, issue, &updated, occurredAt)
+	return s.evaluateAndDispatchIssue(ctx, repo, issue, updated, occurredAt)
 }
 
 func (s *Service) handleRebaseCommand(ctx context.Context, repo forge.RepoID, task durable.Task, occurredAt time.Time) error {
@@ -387,40 +395,50 @@ func (s *Service) handleRebaseCommand(ctx context.Context, repo forge.RepoID, ta
 	return nil
 }
 
-func (s *Service) resumeFromHumanInput(
+func (s *Service) transitionFromHumanInput(
 	ctx context.Context,
 	repo forge.RepoID,
 	task durable.Task,
 	approveTriage bool,
 	occurredAt time.Time,
-) error {
+) (durable.Task, error) {
 	tr, err := workflow.Transition(task.Status, workflow.EventHumanRepliedOrApproved, workflow.TransitionContext{
 		ClaimEpoch:  task.ClaimEpoch,
 		OriginLane:  task.OriginLane,
 		PendingLane: workflow.OriginLaneWriter,
 	})
 	if err != nil {
-		return err
+		return durable.Task{}, err
 	}
 	upd := durable.TaskUpdate{
-		Status:         &tr.To,
-		PendingLane:    &tr.PendingLane,
-		NextClaimEpoch: &tr.NextClaimEpoch,
-		LastEventAt:    optionalTimePtr(occurredAt),
+		Status:           &tr.To,
+		PendingLane:      &tr.PendingLane,
+		NextClaimEpoch:   &tr.NextClaimEpoch,
+		ClearActiveRunID: true,
+		LastEventAt:      optionalTimePtr(occurredAt),
 	}
 	if approveTriage && task.IssueSnapshotHash != nil {
 		upd.TriageApprovedSnapshotHash = task.IssueSnapshotHash
 	}
 	updated, err := s.backend.TransitionTaskCAS(ctx, task.TaskID, task.ClaimEpoch, upd)
 	if err != nil {
-		return err
+		return durable.Task{}, err
 	}
 	s.syncIssueLabels(ctx, repo, task.IssueNumber, tr.AddLabels, tr.RemoveLabels)
-	issue, getErr := s.workTracker.GetIssue(ctx, repo, task.IssueNumber)
+	return updated, nil
+}
+
+func (s *Service) reenterDispatchAfterResume(
+	ctx context.Context,
+	repo forge.RepoID,
+	updated *durable.Task,
+	occurredAt time.Time,
+) error {
+	issue, getErr := s.workTracker.GetIssue(ctx, repo, updated.IssueNumber)
 	if getErr != nil {
 		return getErr
 	}
-	return s.evaluateAndDispatchIssue(ctx, repo, issue, &updated, occurredAt)
+	return s.evaluateAndDispatchIssue(ctx, repo, issue, updated, occurredAt)
 }
 
 func (s *Service) handlePRReviewSubmitted(ctx context.Context, event ingress.DomainEvent) error {
@@ -586,11 +604,22 @@ func (s *Service) applyReadyRemovedOrStop(
 	event workflow.Event,
 	occurredAt time.Time,
 ) error {
+	_, _, err := s.applyReadyRemovedOrStopResult(ctx, repo, task, event, occurredAt)
+	return err
+}
+
+func (s *Service) applyReadyRemovedOrStopResult(
+	ctx context.Context,
+	repo forge.RepoID,
+	task durable.Task,
+	event workflow.Event,
+	occurredAt time.Time,
+) (durable.Task, bool, error) {
 	if task.Status == workflow.StateAwaitingReady ||
 		task.Status == workflow.StateCancelled ||
 		task.Status == workflow.StateFailed ||
 		task.Status == workflow.StateCompleted {
-		return nil
+		return task, false, nil
 	}
 
 	tr, err := workflow.Transition(task.Status, event, workflow.TransitionContext{
@@ -599,21 +628,33 @@ func (s *Service) applyReadyRemovedOrStop(
 		PendingLane: task.PendingLane,
 	})
 	if err != nil {
-		return nil
+		return task, false, nil
 	}
-	updated, err := s.backend.TransitionTaskCAS(ctx, task.TaskID, task.ClaimEpoch, durable.TaskUpdate{
+	upd := durable.TaskUpdate{
 		Status:      &tr.To,
 		LastEventAt: optionalTimePtr(occurredAt),
-	})
+	}
+	if tr.To == workflow.StateCancelled {
+		upd.ClearActiveRunID = true
+	}
+	updated, err := s.backend.TransitionTaskCAS(ctx, task.TaskID, task.ClaimEpoch, upd)
 	if err != nil {
-		return err
+		return durable.Task{}, false, err
 	}
 	s.syncIssueLabels(ctx, repo, task.IssueNumber, tr.AddLabels, tr.RemoveLabels)
 
-	if tr.To == workflow.StateCancelling {
+	switch tr.To {
+	case workflow.StateCancelling:
 		s.cancelInFlightRun(ctx, repo, updated, occurredAt)
+	case workflow.StateCancelled:
+		s.cancelActiveRepoClaim(ctx, repo, updated.IssueNumber, updated.ClaimEpoch)
+	case workflow.StateAwaitingReady, workflow.StateBlocked, workflow.StateQueued,
+		workflow.StateNeedsHumanInput, workflow.StateReadyForReview, workflow.StateFailed,
+		workflow.StateNeedsAttention, workflow.StateCompleted, workflow.StatePreWriteTriage,
+		workflow.StateWriting, workflow.StateTier0Gate, workflow.StateReviewing,
+		workflow.StateSendBack, workflow.StateRevising, workflow.StateCIFix, workflow.StateRebasing:
 	}
-	return nil
+	return updated, true, nil
 }
 
 func (s *Service) cancelInFlightRun(ctx context.Context, repo forge.RepoID, task durable.Task, occurredAt time.Time) {
@@ -1384,20 +1425,6 @@ func isFailingCIConclusion(checkConc, statusState string) bool {
 		return true
 	}
 	return false
-}
-
-func parseSlashCommand(body string) (cmd, arg string, ok bool) {
-	for _, rawLine := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
-		fields := strings.Fields(strings.TrimSpace(rawLine))
-		if len(fields) >= 2 && strings.EqualFold(fields[0], "/factory") {
-			cmd = strings.ToLower(fields[1])
-			if len(fields) >= 3 {
-				arg = fields[2]
-			}
-			return cmd, arg, true
-		}
-	}
-	return "", "", false
 }
 
 func isFactoryMarkerComment(body string) bool {

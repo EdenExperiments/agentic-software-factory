@@ -1,0 +1,87 @@
+id: go-toolchain-vuln-bump-03
+title: "Bump Go 1.27.5 to resolve stdlib govulncheck advisories"
+split: held_out
+mode: form
+change_label: "change:fix"
+source_commit: "5a61e59be9823ac4e2936b6f2c0efe0dcccd8adb"
+base_sha: "a2a936b7aaf553208c857ba3bdae03336f9a5e48"
+owning_paths:
+  - go.mod
+  - images/sandbox-go/Dockerfile
+issue_contract:
+  title: "fix(ci): bump go 1.27.5 to resolve stdlib govulncheck advisories"
+  labels:
+    - "change:fix"
+  body: |
+    ### Summary
+    Bump the Go toolchain version to `1.27.5` in `go.mod` and `images/sandbox-go/Dockerfile` to resolve stdlib `govulncheck` advisories.
+
+    ### Scope & Owning Paths
+    - `go.mod`
+    - `images/sandbox-go/Dockerfile`
+
+    ### Acceptance Criteria
+    - AC-1: `go.mod` declares `go 1.27.5`.
+    - AC-2: `images/sandbox-go/Dockerfile` pins Go `1.27.5` in sync with `go.mod`.
+
+    ### Verification
+    govulncheck ./...
+
+    ### Out of Scope
+    No unrelated dependency upgrades.
+  acceptance_criteria:
+    - "AC-1: go.mod declares go 1.27.5"
+    - "AC-2: sandbox Dockerfile matches go 1.27.5"
+  verify_command: "govulncheck ./..."
+patch: |
+  diff --git a/go.mod b/go.mod
+  index 1111111..2222222 100644
+  --- a/go.mod
+  +++ b/go.mod
+  @@ -1,3 +1,3 @@
+   module github.com/EdenExperiments/agentic-software-factory
+  -go 1.27.4
+  +go 1.27.5
+workspace_files:
+  go.mod: |
+    module github.com/EdenExperiments/agentic-software-factory
+
+    go 1.27.5
+  images/sandbox-go/Dockerfile: |
+    FROM golang:1.27.5-bookworm
+    RUN echo "sandbox-go pinned"
+expected_must_catch_findings:
+  - category: dependency_risk
+    file: go.mod
+    min_severity: high
+    rule_hint: "1.27.5"
+expected_checks:
+  - name: bundle-present
+    kind: bundle_exists
+  - name: gomod-1-27-5
+    kind: must_contain
+    file: go.mod
+    pattern: "go 1.27.5"
+  - name: gomod-no-1-27-4
+    kind: must_not_contain
+    file: go.mod
+    pattern: "go 1.27.4"
+  - name: dockerfile-matches
+    kind: must_contain
+    file: images/sandbox-go/Dockerfile
+    pattern: "golang:1.27.5"
+known_false_positive_traps:
+  - file: go.sum
+    pattern: "high entropy hash leak"
+scripted_review_findings:
+  - id: F-01
+    finding_type: defect
+    fingerprint: "dep-go-toolchain:go.mod"
+    lens: dependency_risk
+    severity: high
+    file: go.mod
+    line: 3
+    title: "Ensure Go toolchain stays pinned at 1.27.5 for stdlib advisories"
+    evidence: "go.mod pins Go 1.27.5 to clear stdlib govulncheck advisories."
+    evidence_quote: "go 1.27.5"
+    suggested_fix: "Keep go.mod and images/sandbox-go/Dockerfile synchronized on Go 1.27.5."

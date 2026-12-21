@@ -1,0 +1,109 @@
+id: go-semgrep-mathrand-pattern-02
+title: "Fix Go function pattern in semgrep math/rand rule"
+split: calibration
+mode: form
+change_label: "change:fix"
+source_commit: "751885cf312094b350a08c52da84c3bc36afb614"
+base_sha: "8b77f25351b16613de28ce9cadd750531b54fac8"
+owning_paths:
+  - .semgrep/
+issue_contract:
+  title: "fix(ci): fix Go function pattern in semgrep math/rand rule"
+  labels:
+    - "change:fix"
+  body: |
+    ### Summary
+    Update `.semgrep/rules.yml` so the `math/rand` rule matches Go functions with zero, single, and tuple return signatures using `pattern-either`.
+
+    ### Scope & Owning Paths
+    - `.semgrep/`
+
+    ### Acceptance Criteria
+    - AC-1: `.semgrep/rules.yml` matches void, single-return, and multi-return Go functions.
+    - AC-2: `semgrep --config .semgrep/rules.yml --metrics=off .` parses without errors.
+
+    ### Verification
+    semgrep --config .semgrep/rules.yml --metrics=off .
+
+    ### Out of Scope
+    No changes to Go source packages.
+  acceptance_criteria:
+    - "AC-1: matches zero, single, and tuple Go return signatures"
+    - "AC-2: offline semgrep rule parses cleanly"
+  verify_command: "semgrep --config .semgrep/rules.yml --metrics=off ."
+patch: |
+  diff --git a/.semgrep/rules.yml b/.semgrep/rules.yml
+  index df950a9..ba3a608 100644
+  --- a/.semgrep/rules.yml
+  +++ b/.semgrep/rules.yml
+  @@ -47,10 +47,19 @@ rules:
+  -      - pattern-inside: |
+  -          func $FUNC(...) ... {
+  -            ...
+  -          }
+  +      - pattern-either:
+  +          - pattern-inside: |
+  +              func $FUNC(...) {
+  +                ...
+  +              }
+  +          - pattern-inside: |
+  +              func $FUNC(...) $RET {
+  +                ...
+  +              }
+  +          - pattern-inside: |
+  +              func $FUNC(...) (...) {
+  +                ...
+  +              }
+workspace_files:
+  .semgrep/rules.yml: |
+    rules:
+      - id: tier0-no-math-rand
+        patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  func $FUNC(...) {
+                    ...
+                  }
+              - pattern-inside: |
+                  func $FUNC(...) $RET {
+                    ...
+                  }
+              - pattern-inside: |
+                  func $FUNC(...) (...) {
+                    ...
+                  }
+expected_must_catch_findings:
+  - category: correctness
+    file: .semgrep/rules.yml
+    min_severity: medium
+    rule_hint: "pattern-either"
+expected_checks:
+  - name: bundle-present
+    kind: bundle_exists
+  - name: uses-pattern-either
+    kind: must_contain
+    file: .semgrep/rules.yml
+    pattern: "pattern-either:"
+  - name: matches-single-ret
+    kind: must_contain
+    file: .semgrep/rules.yml
+    pattern: "func $FUNC(...) $RET {"
+  - name: matches-tuple-ret
+    kind: must_contain
+    file: .semgrep/rules.yml
+    pattern: "func $FUNC(...) (...) {"
+known_false_positive_traps:
+  - file: .semgrep/rules.yml
+    pattern: "crypto/rand false positive"
+scripted_review_findings:
+  - id: F-01
+    finding_type: defect
+    fingerprint: "corr-semgrep-sig:.semgrep/rules.yml"
+    lens: correctness
+    severity: medium
+    file: .semgrep/rules.yml
+    line: 4
+    title: "Invalid Go function ellipsis return pattern bypassed rule parsing"
+    evidence: "Using pattern-either enumerates void, single, and tuple return signatures cleanly."
+    evidence_quote: "- pattern-either:"
+    suggested_fix: "Keep explicit pattern-either branches for void, $RET, and (...) returns."

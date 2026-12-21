@@ -32,6 +32,8 @@ type WebhookHandlerConfig struct {
 	Dedup           WebhookDedupStore
 	ProcessedEvents ProcessedEventStore
 	Sink            EventSink
+	CommandSink     SlashCommandSink
+	Permissions     PermissionChecker
 	Wakeup          BlockedTaskWakeup
 	Clock           core.Clock
 	DedupTTL        time.Duration
@@ -44,6 +46,8 @@ type WebhookHandler struct {
 	dedup           WebhookDedupStore
 	processedEvents ProcessedEventStore
 	sink            EventSink
+	commandSink     SlashCommandSink
+	permissions     PermissionChecker
 	wakeup          BlockedTaskWakeup
 	clock           core.Clock
 	dedupTTL        time.Duration
@@ -78,6 +82,8 @@ func NewWebhookHandler(cfg WebhookHandlerConfig) (*WebhookHandler, error) {
 		dedup:           dedup,
 		processedEvents: processed,
 		sink:            cfg.Sink,
+		commandSink:     cfg.CommandSink,
+		permissions:     cfg.Permissions,
 		wakeup:          cfg.Wakeup,
 		clock:           clk,
 		dedupTTL:        ttl,
@@ -166,7 +172,13 @@ func (h *WebhookHandler) emitIfNotProcessed(ctx context.Context, ev DomainEvent)
 			return nil
 		}
 	}
+	if err := attachAuthorizedCommand(ctx, h.permissions, &ev); err != nil {
+		return err
+	}
 	if err := h.sink.Emit(ctx, ev); err != nil {
+		return err
+	}
+	if err := dispatchCommandSink(ctx, h.commandSink, ev.Command); err != nil {
 		return err
 	}
 	if h.wakeup != nil && (ev.Type == EventIssueClosed || ev.Type == EventPullRequestMerged) {

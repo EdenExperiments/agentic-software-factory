@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ const (
 	sqlStateInsufficientPrivilege = "42501"
 	sqlStateUniqueViolation       = "23505"
 	sqlStateCheckViolation        = "23514"
+	sqlStateForeignKeyViolation   = "23503"
 )
 
 func TestBootstrapRolesSQL(t *testing.T) {
@@ -76,10 +78,16 @@ func TestMigrateAllAndRoleIsolation(t *testing.T) {
 		verifyFactoryRoleDML(ctx, t, factoryPool)
 		verifyDeniedAccess(ctx, t, factoryPool, []string{
 			"SELECT count(*) FROM review.pr_reviews",
+			"SELECT count(*) FROM review.verdicts",
+			"SELECT count(*) FROM review.findings",
+			"SELECT count(*) FROM review.feedback_ratings",
 			"SELECT count(*) FROM review.river_job",
 			"SELECT count(*) FROM ops.daemon_state",
 			"SELECT count(*) FROM ops.budget_ledger",
 			"INSERT INTO review.pr_reviews (review_id, idempotency_key, repo, head_sha, overall_severity, decision) VALUES ('r-x', 'k-x', 'org/repo', 'sha', 'low', 'approve')",
+			"INSERT INTO review.verdicts (verdict_id, review_id, idempotency_key, repo, mode, head_sha, risk_tier, risk_score, overall_severity, decision) VALUES ('v-x', 'r-x', 'vk-x', 'org/repo', 'pr_only', 'sha', 'low', 10, 'none', 'approve')",
+			"INSERT INTO review.findings (finding_id, verdict_id, fingerprint, lens, severity, file, message) VALUES ('f-x', 'v-x', 'fp-x', 'correctness', 'low', 'a.go', 'msg')",
+			"INSERT INTO review.feedback_ratings (rating_id, review_id, idempotency_key, rating, rater) VALUES ('fr-x', 'r-x', 'fk-x', 'useful', 'alice')",
 			"UPDATE ops.daemon_state SET state = 'paused' WHERE id = 1",
 			"CREATE TABLE factory.forbidden_ddl (id INT)",
 			"CREATE TABLE public.forbidden_ddl (id INT)",
@@ -104,9 +112,15 @@ func TestMigrateAllAndRoleIsolation(t *testing.T) {
 			"SELECT count(*) FROM factory.tasks",
 			"SELECT count(*) FROM factory.river_job",
 			"SELECT count(*) FROM review.pr_reviews",
+			"SELECT count(*) FROM review.verdicts",
+			"SELECT count(*) FROM review.findings",
+			"SELECT count(*) FROM review.feedback_ratings",
 			"SELECT count(*) FROM review.river_job",
 			"INSERT INTO factory.tasks (task_id, repo, issue_number, status) VALUES ('t-y', 'org/repo', 998, 'queued')",
 			"INSERT INTO review.pr_reviews (review_id, idempotency_key, repo, head_sha, overall_severity, decision) VALUES ('r-y', 'k-y', 'org/repo', 'sha', 'low', 'approve')",
+			"INSERT INTO review.verdicts (verdict_id, review_id, idempotency_key, repo, mode, head_sha, risk_tier, risk_score, overall_severity, decision) VALUES ('v-y', 'r-y', 'vk-y', 'org/repo', 'pr_only', 'sha', 'low', 10, 'none', 'approve')",
+			"INSERT INTO review.findings (finding_id, verdict_id, fingerprint, lens, severity, file, message) VALUES ('f-y', 'v-y', 'fp-y', 'correctness', 'low', 'a.go', 'msg')",
+			"INSERT INTO review.feedback_ratings (rating_id, review_id, idempotency_key, rating, rater) VALUES ('fr-y', 'r-y', 'fk-y', 'useful', 'alice')",
 			"CREATE TABLE ops.forbidden_ddl (id INT)",
 			"CREATE TABLE public.forbidden_ddl (id INT)",
 		})
@@ -115,6 +129,10 @@ func TestMigrateAllAndRoleIsolation(t *testing.T) {
 		verifyFactoryConstraints(ctx, t, factoryPool)
 		verifyReviewConstraints(ctx, t, reviewPool)
 		verifyOpsConstraints(ctx, t, opsPool)
+	})
+	t.Run("slice3_review_down_up_roundtrip", func(t *testing.T) {
+		migratorDSN := buildRoleDSN(hostPort, "migrator_role", localDevCred("migrator"), "")
+		verifySlice3MigrationRoundTrip(ctx, t, openPool(ctx, t, migratorDSN), reviewPool)
 	})
 }
 
@@ -216,6 +234,9 @@ func verifyTablesAndSeed(ctx context.Context, t *testing.T, pool *pgxpool.Pool) 
 		},
 		"review": {
 			"pr_reviews",
+			"verdicts",
+			"findings",
+			"feedback_ratings",
 			"river_job",
 			"river_leader",
 			"river_migration",
@@ -338,6 +359,73 @@ func verifyReviewRoleDML(ctx context.Context, t *testing.T, pool *pgxpool.Pool) 
 		t.Fatalf("select review.pr_reviews: %v", err)
 	}
 	mustExec(ctx, t, pool, `UPDATE review.pr_reviews SET decision = 'send_back' WHERE review_id = 'rev-dml-1'`)
+
+	// review.verdicts CRUD
+	mustExec(ctx, t, pool, `
+		INSERT INTO review.verdicts (
+			verdict_id, review_id, idempotency_key, repo, pr_number, mode,
+			base_sha, head_sha, risk_tier, risk_score, overall_severity, decision,
+			same_family, lenses_run, cost_usd, input_tokens, cached_tokens, cache_write_tokens, output_tokens,
+			prompt_hash, payload_json
+		) VALUES (
+			'ver-dml-1', 'rev-dml-1', 'org/repo#12@deadbeef:r1', 'org/repo', 12, 'pr_only',
+			'base123', 'deadbeef', 'high', 74, 'high', 'send_back',
+			false, ARRAY['correctness', 'security'], 0.1400, 18200, 14100, 16000, 2100,
+			'sha256:abc', '{"schema_version":"1"}'::jsonb
+		)
+	`)
+	var riskTier string
+	if err := pool.QueryRow(ctx, `SELECT risk_tier FROM review.verdicts WHERE verdict_id = 'ver-dml-1'`).Scan(&riskTier); err != nil {
+		t.Fatalf("select review.verdicts: %v", err)
+	}
+	if riskTier != "high" {
+		t.Fatalf("expected risk_tier='high', got %q", riskTier)
+	}
+	mustExec(ctx, t, pool, `UPDATE review.verdicts SET decision = 'approve' WHERE verdict_id = 'ver-dml-1'`)
+
+	// review.findings CRUD + generated is_omission flag
+	mustExec(ctx, t, pool, `
+		INSERT INTO review.findings (
+			finding_id, verdict_id, external_id, fingerprint, lens, severity,
+			finding_type, breaks_ac, ac_id, file, line, title, message,
+			evidence, suggested_fix, grounded, grounding_status
+		) VALUES (
+			'fnd-dml-1', 'ver-dml-1', 'F-01', 'sec-hmac:a.go', 'security', 'high',
+			'omission', true, 'AC-1', 'a.go', 0, 'Missing HMAC check', 'Webhook signature not verified',
+			'bytes.Equal', 'hmac.Equal', true, 'grounded'
+		)
+	`)
+	var isOmission bool
+	if err := pool.QueryRow(ctx, `SELECT is_omission FROM review.findings WHERE finding_id = 'fnd-dml-1'`).Scan(&isOmission); err != nil {
+		t.Fatalf("select review.findings is_omission: %v", err)
+	}
+	if !isOmission {
+		t.Fatal("expected generated is_omission=true for finding_type='omission'")
+	}
+	mustExec(ctx, t, pool, `UPDATE review.findings SET grounding_status = 'ungrounded', grounded = false WHERE finding_id = 'fnd-dml-1'`)
+
+	// review.feedback_ratings CRUD
+	mustExec(ctx, t, pool, `
+		INSERT INTO review.feedback_ratings (
+			rating_id, review_id, verdict_id, finding_id, idempotency_key,
+			fingerprint, rating, rater, comment_ref, comment_body
+		) VALUES (
+			'rat-dml-1', 'rev-dml-1', 'ver-dml-1', 'fnd-dml-1', 'org/repo#12:comment:1',
+			'sec-hmac:a.go', 'useful', 'alice', 'https://github.com/org/repo/pull/12#issuecomment-1', 'review-rating: useful'
+		)
+	`)
+	var rater string
+	if err := pool.QueryRow(ctx, `SELECT rater FROM review.feedback_ratings WHERE rating_id = 'rat-dml-1'`).Scan(&rater); err != nil {
+		t.Fatalf("select review.feedback_ratings: %v", err)
+	}
+	if rater != "alice" {
+		t.Fatalf("expected rater='alice', got %q", rater)
+	}
+	mustExec(ctx, t, pool, `UPDATE review.feedback_ratings SET rating = 'false_positive' WHERE rating_id = 'rat-dml-1'`)
+
+	mustExec(ctx, t, pool, `DELETE FROM review.feedback_ratings WHERE rating_id = 'rat-dml-1'`)
+	mustExec(ctx, t, pool, `DELETE FROM review.findings WHERE finding_id = 'fnd-dml-1'`)
+	mustExec(ctx, t, pool, `DELETE FROM review.verdicts WHERE verdict_id = 'ver-dml-1'`)
 	mustExec(ctx, t, pool, `DELETE FROM review.pr_reviews WHERE review_id = 'rev-dml-1'`)
 
 	// review.river_job CRUD
@@ -470,6 +558,124 @@ func verifyReviewConstraints(ctx context.Context, t *testing.T, pool *pgxpool.Po
 		VALUES ('rev-c-2', 'org/repo#99@abc', 'org/repo', 99, 'abc', 'low', 'approve')
 	`)
 	assertPgErrCode(t, err, sqlStateUniqueViolation, "duplicate review.pr_reviews idempotency_key")
+
+	// review.verdicts FK, UNIQUE(idempotency_key), and CHECK constraints
+	_, err = pool.Exec(ctx, `
+		INSERT INTO review.verdicts (verdict_id, review_id, idempotency_key, repo, mode, head_sha, risk_tier, risk_score, overall_severity, decision)
+		VALUES ('ver-orphan', 'missing-review', 'k-orphan', 'org/repo', 'pr_only', 'abc', 'low', 10, 'none', 'approve')
+	`)
+	assertPgErrCode(t, err, sqlStateForeignKeyViolation, "review.verdicts missing review_id FK")
+
+	mustExec(ctx, t, pool, `
+		INSERT INTO review.verdicts (verdict_id, review_id, idempotency_key, repo, mode, head_sha, risk_tier, risk_score, overall_severity, decision)
+		VALUES ('ver-c-1', 'rev-c-1', 'org/repo#99@abc:r1', 'org/repo', 'task_contract', 'abc', 'medium', 45, 'medium', 'send_back')
+	`)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO review.verdicts (verdict_id, review_id, idempotency_key, repo, mode, head_sha, risk_tier, risk_score, overall_severity, decision)
+		VALUES ('ver-c-2', 'rev-c-1', 'org/repo#99@abc:r1', 'org/repo', 'task_contract', 'abc', 'medium', 45, 'medium', 'send_back')
+	`)
+	assertPgErrCode(t, err, sqlStateUniqueViolation, "duplicate review.verdicts idempotency_key")
+
+	_, err = pool.Exec(ctx, `
+		INSERT INTO review.verdicts (verdict_id, review_id, idempotency_key, repo, mode, head_sha, risk_tier, risk_score, overall_severity, decision)
+		VALUES ('ver-bad-score', 'rev-c-1', 'k-bad-score', 'org/repo', 'pr_only', 'abc', 'low', 101, 'none', 'approve')
+	`)
+	assertPgErrCode(t, err, sqlStateCheckViolation, "review.verdicts risk_score > 100")
+
+	_, err = pool.Exec(ctx, `
+		INSERT INTO review.verdicts (verdict_id, review_id, idempotency_key, repo, mode, head_sha, risk_tier, risk_score, overall_severity, decision)
+		VALUES ('ver-bad-decision', 'rev-c-1', 'k-bad-decision', 'org/repo', 'pr_only', 'abc', 'low', 10, 'none', 'maybe')
+	`)
+	assertPgErrCode(t, err, sqlStateCheckViolation, "review.verdicts invalid decision")
+
+	// review.findings FK + CHECK constraints
+	_, err = pool.Exec(ctx, `
+		INSERT INTO review.findings (finding_id, verdict_id, fingerprint, lens, severity, file, message)
+		VALUES ('fnd-orphan', 'missing-verdict', 'fp', 'security', 'high', 'a.go', 'msg')
+	`)
+	assertPgErrCode(t, err, sqlStateForeignKeyViolation, "review.findings missing verdict_id FK")
+
+	_, err = pool.Exec(ctx, `
+		INSERT INTO review.findings (finding_id, verdict_id, fingerprint, lens, severity, file, line, message)
+		VALUES ('fnd-bad-line', 'ver-c-1', 'fp', 'security', 'high', 'a.go', -1, 'msg')
+	`)
+	assertPgErrCode(t, err, sqlStateCheckViolation, "review.findings negative line")
+
+	_, err = pool.Exec(ctx, `
+		INSERT INTO review.findings (finding_id, verdict_id, fingerprint, lens, severity, finding_type, file, message)
+		VALUES ('fnd-bad-type', 'ver-c-1', 'fp', 'security', 'high', 'suggestion', 'a.go', 'msg')
+	`)
+	assertPgErrCode(t, err, sqlStateCheckViolation, "review.findings invalid finding_type")
+
+	mustExec(ctx, t, pool, `
+		INSERT INTO review.findings (finding_id, verdict_id, fingerprint, lens, severity, finding_type, file, message)
+		VALUES ('fnd-c-1', 'ver-c-1', 'fp-1', 'correctness', 'low', 'defect', 'a.go', 'msg')
+	`)
+	var isOmission bool
+	if err := pool.QueryRow(ctx, `SELECT is_omission FROM review.findings WHERE finding_id = 'fnd-c-1'`).Scan(&isOmission); err != nil {
+		t.Fatalf("select defect is_omission: %v", err)
+	}
+	if isOmission {
+		t.Fatal("expected generated is_omission=false for finding_type='defect'")
+	}
+
+	// review.feedback_ratings FK + UNIQUE(idempotency_key) + blank checks
+	mustExec(ctx, t, pool, `
+		INSERT INTO review.feedback_ratings (rating_id, review_id, verdict_id, finding_id, idempotency_key, rating, rater)
+		VALUES ('rat-c-1', 'rev-c-1', 'ver-c-1', 'fnd-c-1', 'org/repo#99:c1', 'helpful', 'bob')
+	`)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO review.feedback_ratings (rating_id, review_id, idempotency_key, rating, rater)
+		VALUES ('rat-c-2', 'rev-c-1', 'org/repo#99:c1', 'helpful', 'bob')
+	`)
+	assertPgErrCode(t, err, sqlStateUniqueViolation, "duplicate review.feedback_ratings idempotency_key")
+
+	_, err = pool.Exec(ctx, `
+		INSERT INTO review.feedback_ratings (rating_id, review_id, idempotency_key, rating, rater)
+		VALUES ('rat-blank', 'rev-c-1', 'org/repo#99:c2', '   ', 'bob')
+	`)
+	assertPgErrCode(t, err, sqlStateCheckViolation, "blank review.feedback_ratings rating")
+}
+
+func verifySlice3MigrationRoundTrip(ctx context.Context, t *testing.T, migratorPool, reviewPool *pgxpool.Pool) {
+	t.Helper()
+
+	raw, err := os.ReadFile("sql/0002_slice3_review.sql")
+	if err != nil {
+		t.Fatalf("read 0002_slice3_review.sql: %v", err)
+	}
+	parts := strings.Split(string(raw), "-- +goose Down")
+	if len(parts) != 2 {
+		t.Fatal("expected single '-- +goose Down' marker in 0002_slice3_review.sql")
+	}
+	upSQL := strings.TrimPrefix(strings.TrimSpace(parts[0]), "-- +goose Up")
+	downSQL := parts[1]
+
+	mustExec(ctx, t, migratorPool, downSQL)
+	for _, table := range []string{"verdicts", "findings", "feedback_ratings"} {
+		var exists bool
+		if err := migratorPool.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'review' AND table_name = $1)`,
+			table,
+		).Scan(&exists); err != nil {
+			t.Fatalf("check dropped review.%s: %v", table, err)
+		}
+		if exists {
+			t.Fatalf("expected review.%s to be dropped by -- +goose Down", table)
+		}
+	}
+
+	mustExec(ctx, t, migratorPool, upSQL)
+	var count int
+	if err := reviewPool.QueryRow(ctx, `SELECT count(*) FROM review.verdicts`).Scan(&count); err != nil {
+		t.Fatalf("review_role select review.verdicts after re-apply: %v", err)
+	}
+	if err := reviewPool.QueryRow(ctx, `SELECT count(*) FROM review.findings`).Scan(&count); err != nil {
+		t.Fatalf("review_role select review.findings after re-apply: %v", err)
+	}
+	if err := reviewPool.QueryRow(ctx, `SELECT count(*) FROM review.feedback_ratings`).Scan(&count); err != nil {
+		t.Fatalf("review_role select review.feedback_ratings after re-apply: %v", err)
+	}
 }
 
 func verifyOpsConstraints(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {

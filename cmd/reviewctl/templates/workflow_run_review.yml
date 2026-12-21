@@ -1,0 +1,131 @@
+# Safe workflow_run GitHub Actions reference template for stateless reviewctl.
+# Export via: reviewctl template --out .github/workflows/factory-review.yml
+#
+# SECURITY MODEL (fork-safe, least-privilege):
+#   1. Triggers on `workflow_run` (NOT `pull_request_target` checking out untrusted HEAD).
+#   2. Never checks out or executes untrusted fork PR code on the host runner.
+#   3. Loads `/factory.yml` and `skills/` strictly from `default_branch`.
+#   4. Verifies artifact-supplied `pr_number` and `head_sha` against the GitHub API
+#      before posting any Check Run or PR comment.
+#   5. Scopes LLM API keys strictly to the final review step (never exposed during
+#      artifact download or untrusted metadata verification).
+#   6. All file reads on `head_sha` inside `reviewctl` use `os.OpenRoot` / `git cat-file`.
+#
+# Before enabling: replace every placeholder action ref with a verified 40-char commit SHA.
+
+name: Factory Stateless PR Review
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+# Deny all permissions by default; grant only the minimum required per job.
+permissions: {}
+
+concurrency:
+  group: factory-review-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    steps:
+      # Check out ONLY the trusted default branch (never the PR head ref).
+      - name: Checkout trusted default branch config and skills
+        uses: actions/checkout@0000000000000000000000000000000000000000 # TODO: pin 40-char SHA for actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            factory.yml
+            AGENTS.md
+            skills
+
+      # Download untrusted metadata artifact emitted by the CI workflow run.
+      # No LLM secrets are present in this step.
+      - name: Download PR metadata artifact
+        uses: actions/download-artifact@0000000000000000000000000000000000000000 # TODO: pin 40-char SHA for actions/download-artifact@v4
+        with:
+          name: pr-metadata
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+          path: /tmp/pr-meta
+
+      # Verify artifact-supplied pr_number and head_sha via the GitHub API
+      # (never trust unverified artifact payloads from forks).
+      - name: Verify PR number and head SHA against GitHub API
+        id: verify_pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EXPECTED_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="$(jq -er '.pr_number | numbers | select(. > 0)' /tmp/pr-meta/metadata.json)"
+          ARTIFACT_SHA="$(jq -er '.head_sha | strings | select(test("^[0-9a-f]{40}$"))' /tmp/pr-meta/metadata.json)"
+          if [ "${ARTIFACT_SHA}" != "${EXPECTED_HEAD_SHA}" ]; then
+            echo "artifact head_sha mismatch" >&2
+            exit 1
+          fi
+          API_SHA="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+          if [ "${API_SHA}" != "${EXPECTED_HEAD_SHA}" ]; then
+            echo "GitHub API head.sha mismatch for PR #${PR_NUMBER}" >&2
+            exit 1
+          fi
+          echo "pr_number=${PR_NUMBER}" >> "${GITHUB_OUTPUT}"
+          echo "head_sha=${API_SHA}" >> "${GITHUB_OUTPUT}"
+
+      # Fetch PR diff via GitHub API without executing any PR code.
+      - name: Fetch PR diff via GitHub API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.verify_pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api \
+            -H "Accept: application/vnd.github.v3.diff" \
+            "repos/${REPO}/pulls/${PR_NUMBER}" > /tmp/pr.diff
+
+      # Set up Go toolchain to run stateless reviewctl (zero DB / zero Docker).
+      - name: Set up Go
+        uses: actions/setup-go@0000000000000000000000000000000000000000 # TODO: pin 40-char SHA for actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache: false
+
+      # Run zero-DB reviewctl with ephemeral embedded llmproxy and USD cap.
+      # LLM provider key is scoped exclusively to this step.
+      - name: Run stateless reviewctl review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.FACTORY_ANTHROPIC_API_KEY }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.verify_pr.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.verify_pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          go run ./cmd/reviewctl review \
+            --repo "${REPO}" \
+            --pr "${PR_NUMBER}" \
+            --head "${HEAD_SHA}" \
+            --diff /tmp/pr.diff \
+            --mode llm_direct \
+            --max-cost-usd 1.00 \
+            --format json \
+            --out /tmp/verdict.json
+
+      - name: Upload review verdict artifact
+        uses: actions/upload-artifact@0000000000000000000000000000000000000000 # TODO: pin 40-char SHA for actions/upload-artifact@v4
+        with:
+          name: factory-review-verdict
+          path: /tmp/verdict.json
+          retention-days: 14

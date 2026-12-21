@@ -23,6 +23,8 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/codeintel"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory/gate"
+	factoryreview "github.com/EdenExperiments/agentic-software-factory/internal/factory/review"
+	"github.com/EdenExperiments/agentic-software-factory/internal/factory/triage"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
@@ -30,6 +32,7 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/reviewengine"
 )
 
 // EpisodeJobKind is the River job kind for factory execution episodes.
@@ -80,48 +83,54 @@ func (w *EpisodeWorker) Work(ctx context.Context, job *river.Job[EpisodeJobArgs]
 }
 
 type episodeState struct {
-	args            EpisodeJobArgs
-	repo            forge.RepoID
-	task            durable.Task
-	repoMeta        forge.Repository
-	repoCfg         config.RepoConfig
-	issue           forge.Issue
-	contract        *workflow.TaskContract
-	riskTier        string
-	modelTier       agentspecs.ModelTier
-	modelRef        string
-	escalated       bool
-	reservationID   string
-	episodeResRunID string
-	currentRunID    string
-	taskCapUSD      float64
-	repoCapUSD      float64
-	globalCapUSD    float64
-	cacheLease      *cache.VolumeLease
-	totalUsage      core.LLMUsage
-	startedAt       time.Time
-	laneTimeout     time.Duration
-	lastGate        gate.GateReport
-	lastArtifact    episodeArtifactPayload
-	failureNote     string
-	attemptsRun     int
-	promptHash      string
-	runCreds        []string
+	args              EpisodeJobArgs
+	repo              forge.RepoID
+	task              durable.Task
+	repoMeta          forge.Repository
+	repoCfg           config.RepoConfig
+	issue             forge.Issue
+	contract          *workflow.TaskContract
+	riskTier          string
+	modelTier         agentspecs.ModelTier
+	modelRef          string
+	escalated         bool
+	reservationID     string
+	episodeResRunID   string
+	currentRunID      string
+	taskCapUSD        float64
+	repoCapUSD        float64
+	globalCapUSD      float64
+	cacheLease        *cache.VolumeLease
+	totalUsage        core.LLMUsage
+	startedAt         time.Time
+	laneTimeout       time.Duration
+	lastGate          gate.GateReport
+	lastArtifact      episodeArtifactPayload
+	failureNote       string
+	attemptsRun       int
+	promptHash        string
+	runCreds          []string
+	reviewRounds      int
+	lastVerdict       *reviewengine.ReviewVerdict
+	reviewUsage       core.LLMUsage
+	priorFindings     []reviewengine.Finding
+	prevReviewHeadSHA string
 }
 
 type episodeArtifactPayload struct {
-	BundleIngested bool              `json:"bundle_ingested"`
-	GateReport     gate.GateReport   `json:"gate_report"`
-	Usage          core.LLMUsage     `json:"usage"`
-	Watchdog       *watchdogSnapshot `json:"watchdog,omitempty"`
-	Cancelled      bool              `json:"cancelled,omitempty"`
-	InfraError     string            `json:"infra_error,omitempty"`
-	PolicyError    string            `json:"policy_error,omitempty"`
-	HeadSHA        string            `json:"head_sha,omitempty"`
-	BaseSHA        string            `json:"base_sha,omitempty"`
-	PristineDir    string            `json:"pristine_dir,omitempty"`
-	PromptHash     string            `json:"prompt_hash,omitempty"`
-	AddedTests     []string          `json:"added_tests,omitempty"`
+	BundleIngested  bool              `json:"bundle_ingested"`
+	GateReport      gate.GateReport   `json:"gate_report"`
+	Usage           core.LLMUsage     `json:"usage"`
+	Watchdog        *watchdogSnapshot `json:"watchdog,omitempty"`
+	Cancelled       bool              `json:"cancelled,omitempty"`
+	NeedsHumanInput string            `json:"needs_human_input,omitempty"`
+	InfraError      string            `json:"infra_error,omitempty"`
+	PolicyError     string            `json:"policy_error,omitempty"`
+	HeadSHA         string            `json:"head_sha,omitempty"`
+	BaseSHA         string            `json:"base_sha,omitempty"`
+	PristineDir     string            `json:"pristine_dir,omitempty"`
+	PromptHash      string            `json:"prompt_hash,omitempty"`
+	AddedTests      []string          `json:"added_tests,omitempty"`
 }
 
 type watchdogSnapshot struct {
@@ -132,12 +141,13 @@ type watchdogSnapshot struct {
 }
 
 type episodeCompletionMeta struct {
-	Usage       core.LLMUsage     `json:"usage"`
-	Watchdog    *watchdogSnapshot `json:"watchdog,omitempty"`
-	Cancelled   bool              `json:"cancelled,omitempty"`
-	PolicyError string            `json:"policy_error,omitempty"`
-	InfraError  string            `json:"infra_error,omitempty"`
-	RunCred     string            `json:"-"`
+	Usage           core.LLMUsage     `json:"usage"`
+	Watchdog        *watchdogSnapshot `json:"watchdog,omitempty"`
+	Cancelled       bool              `json:"cancelled,omitempty"`
+	NeedsHumanInput string            `json:"needs_human_input,omitempty"`
+	PolicyError     string            `json:"policy_error,omitempty"`
+	InfraError      string            `json:"infra_error,omitempty"`
+	RunCred         string            `json:"-"`
 }
 
 type episodeWorkspaceMeta struct {
@@ -269,10 +279,16 @@ func (s *Service) runPreWriteTriageStage(ctx context.Context, st *episodeState) 
 		return false, nil
 	}
 	approved := st.task.TriageApprovedSnapshotHash != nil && *st.task.TriageApprovedSnapshotHash == st.args.SnapshotHash
-	needsTriage := !approved && s.llmCompletion != nil &&
-		(st.repoCfg.IssueContract.Mode == "lightweight" || riskMeetsFloor(st.riskTier, st.repoCfg.Execution.PreWriteTriage.RiskFloor))
-
-	if needsTriage {
+	if !approved && s.triageGate != nil {
+		clarifyMsg, pauseForHuman, err := s.evaluatePreWriteTriageGate(ctx, st)
+		if err != nil {
+			return true, s.handleEpisodeClassifiedError(ctx, st, err)
+		}
+		if pauseForHuman {
+			return true, s.pauseEpisodeForHumanInput(ctx, st, clarifyMsg)
+		}
+	} else if !approved && s.llmCompletion != nil &&
+		(st.repoCfg.IssueContract.Mode == "lightweight" || riskMeetsFloor(st.riskTier, st.repoCfg.Execution.PreWriteTriage.RiskFloor)) {
 		clarifyMsg, pauseForHuman, err := s.evaluatePreWriteTriageLLM(ctx, st)
 		if err != nil {
 			return true, s.handleEpisodeClassifiedError(ctx, st, err)
@@ -331,6 +347,34 @@ func (s *Service) evaluatePreWriteTriageLLM(ctx context.Context, st *episodeStat
 	return "", false, nil
 }
 
+func (s *Service) evaluatePreWriteTriageGate(ctx context.Context, st *episodeState) (string, bool, error) {
+	enabled := st.repoCfg.Execution.PreWriteTriage.Enabled
+	res, err := s.triageGate.Evaluate(ctx, triage.Request{
+		RepoFullName:         st.args.Repo,
+		TaskKey:              fmt.Sprintf("%s#%d", st.args.Repo, st.args.IssueNumber),
+		RunID:                st.args.TaskID,
+		ClaimEpoch:           st.task.ClaimEpoch,
+		Mode:                 st.repoCfg.IssueContract.Mode,
+		Enabled:              &enabled,
+		RiskFloor:            st.repoCfg.Execution.PreWriteTriage.RiskFloor,
+		EstimatedRiskTier:    st.riskTier,
+		IssueSnapshotHash:    st.args.SnapshotHash,
+		ApprovedSnapshotHash: stringValue(st.task.TriageApprovedSnapshotHash),
+		ModelAlias:           resolveModelRef(s.daemonCfg, st.repoCfg.Execution.PreWriteTriage.Model),
+		RepoProtectedPaths:   st.repoCfg.ProtectedPaths,
+		Task:                 agentspecs.TaskSpecFromContract(int(st.issue.Number), st.issue.Title, st.issue.Body, st.contract, nil),
+	})
+	s.metrics.RecordUsage(res.Usage)
+	st.totalUsage = addUsage(st.totalUsage, res.Usage)
+	if err != nil {
+		return "", false, err
+	}
+	if res.Decision == triage.DecisionNeedsHumanInput {
+		return res.ClarificationSummary, true, nil
+	}
+	return "", false, nil
+}
+
 func (s *Service) pauseEpisodeForHumanInput(ctx context.Context, st *episodeState, msg string) error {
 	ev := workflow.EventTriageNeedsHuman
 	if st.task.Status == workflow.StateWriting {
@@ -352,11 +396,23 @@ func (s *Service) pauseEpisodeForHumanInput(ctx context.Context, st *episodeStat
 		return err
 	}
 	st.task = updated
+	st.releaseCacheLease()
 	s.settleOrReleaseEpisodeBudget(ctx, st, true)
-	_, _ = s.backend.CompleteClaimCAS(ctx, st.args.ClaimID, st.task.ClaimEpoch)
+	if st.args.ClaimID != "" {
+		_, _ = s.backend.CompleteClaimCAS(ctx, st.args.ClaimID, st.task.ClaimEpoch)
+	}
 	s.syncIssueLabels(ctx, st.repo, st.issue.Number, tr.AddLabels, tr.RemoveLabels)
-	body := fmt.Sprintf("%s\n**Clarification / approval needed:** %s", statusMarker, strings.TrimSpace(msg))
-	_, _ = s.workTracker.UpsertMarkerComment(ctx, st.repo, st.issue.Number, statusMarker, body)
+	req := ClarificationRequest{Reason: strings.TrimSpace(msg)}
+	s.persistClarificationArtifact(ctx, st, req)
+	_, _ = s.workTracker.UpsertMarkerComment(ctx, st.repo, st.issue.Number, statusMarker, FormatClarificationComment(req))
+	s.logInfo(ctx, "episode paused for human input",
+		"task_id", st.task.TaskID,
+		"repo", st.args.Repo,
+		"issue", st.issue.Number,
+		"claim_epoch", st.task.ClaimEpoch,
+		"from_state", string(tr.From),
+		"to_state", string(tr.To),
+	)
 	return nil
 }
 
@@ -593,6 +649,9 @@ func (s *Service) processAttemptArtifacts(
 		s.finishCancelledEpisode(ctx, st.repo, st.task, st.args.ClaimID)
 		return true, nil
 	}
+	if payload.NeedsHumanInput != "" {
+		return true, s.pauseEpisodeForHumanInput(ctx, st, payload.NeedsHumanInput)
+	}
 	if payload.InfraError != "" {
 		return true, workflow.NewWorkflowError(workflow.ErrorClassTransientInfra, "agent_transient_infra", payload.InfraError, nil)
 	}
@@ -641,6 +700,9 @@ func (s *Service) transitionAndRouteTier0(
 
 	switch payload.GateReport.Verdict {
 	case gate.VerdictPassed:
+		if s.prePushReviewer != nil && st.repoCfg.Review.Enabled {
+			return s.runPrePushReviewAndRoute(ctx, st, payload)
+		}
 		return true, s.publishConvergedEpisode(ctx, st, payload)
 	case gate.VerdictDeterministicGate:
 		return s.handleTier0DeterministicFailure(ctx, st, payload.GateReport, maxTier0)
@@ -649,6 +711,112 @@ func (s *Service) transitionAndRouteTier0(
 	default:
 		return true, s.handleTerminalEpisodeError(ctx, st, payload.GateReport.Err())
 	}
+}
+
+func (s *Service) runPrePushReviewAndRoute(
+	ctx context.Context,
+	st *episodeState,
+	payload episodeArtifactPayload,
+) (bool, error) {
+	if err := s.transitionTier0Passed(ctx, st); err != nil {
+		return true, err
+	}
+	round := st.reviewRounds + 1
+	res, err := s.prePushReviewer.ReviewRound(ctx, factoryreview.RoundRequest{
+		RepoFullName:     st.repo.String(),
+		IssueNumber:      int(st.issue.Number),
+		PRNumber:         intValuePtr(st.task.PRNumber),
+		RepoDir:          payload.PristineDir,
+		BaseSHA:          payload.BaseSHA,
+		PrevHeadSHA:      st.prevReviewHeadSHA,
+		HeadSHA:          payload.HeadSHA,
+		Round:            round,
+		ClaimEpoch:       st.task.ClaimEpoch,
+		RunID:            st.currentRunID,
+		TaskContractText: st.issue.Body,
+		OwningPaths:      st.contract.OwningPaths,
+		ChangeLabel:      st.contract.ChangeLabel,
+		Gate:             payload.GateReport,
+		ReviewConfig:     st.repoCfg.Review,
+		WriterModel:      st.modelRef,
+		LensModel:        resolveModelRef(s.daemonCfg, "standard"),
+		CriticModel:      resolveModelRef(s.daemonCfg, "critic"),
+		PriorFindings:    st.priorFindings,
+	})
+	if err != nil {
+		return true, s.handleEpisodeClassifiedError(ctx, st, err)
+	}
+
+	verdictCopy := res.Verdict
+	st.lastVerdict = &verdictCopy
+	st.reviewRounds = res.Round
+	st.prevReviewHeadSHA = payload.HeadSHA
+	st.priorFindings = reviewengine.CloneFindings(res.Verdict.Findings)
+	st.reviewUsage = addUsage(st.reviewUsage, core.LLMUsage{
+		InputTokens:      res.Verdict.Usage.InputTokens,
+		OutputTokens:     res.Verdict.Usage.OutputTokens,
+		CacheReadTokens:  res.Verdict.Usage.CachedTokens,
+		CacheWriteTokens: res.Verdict.Usage.CacheWriteTokens,
+		CostUSD:          res.Verdict.Usage.CostUSD,
+	})
+
+	if updated, casErr := s.backend.TransitionTaskCAS(ctx, st.task.TaskID, st.task.ClaimEpoch, durable.TaskUpdate{
+		ReviewRounds: &st.reviewRounds,
+	}); casErr == nil {
+		st.task = updated
+	}
+
+	switch res.Outcome {
+	case factoryreview.OutcomeApproved:
+		return true, s.publishConvergedEpisode(ctx, st, payload)
+	case factoryreview.OutcomeSendBack:
+		return s.handleReviewSendBack(ctx, st, res)
+	default:
+		return true, s.publishDraftNeedsAttentionEpisode(ctx, st, payload, res)
+	}
+}
+
+func (s *Service) handleReviewSendBack(ctx context.Context, st *episodeState, res factoryreview.RoundResult) (bool, error) {
+	trBack, err := workflow.Transition(st.task.Status, workflow.EventReviewSendBack, workflow.TransitionContext{
+		ClaimEpoch:  st.task.ClaimEpoch,
+		OriginLane:  st.task.OriginLane,
+		PendingLane: st.task.PendingLane,
+	})
+	if err != nil {
+		return true, err
+	}
+	updated, err := s.backend.TransitionTaskCAS(ctx, st.task.TaskID, st.task.ClaimEpoch, durable.TaskUpdate{
+		Status: &trBack.To,
+	})
+	if err != nil {
+		return true, err
+	}
+	st.task = updated
+
+	trDispatch, err := workflow.Transition(st.task.Status, workflow.EventSendBackDispatch, workflow.TransitionContext{
+		ClaimEpoch:  st.task.ClaimEpoch,
+		OriginLane:  st.task.OriginLane,
+		PendingLane: st.task.PendingLane,
+	})
+	if err != nil {
+		return true, err
+	}
+	updated, err = s.backend.TransitionTaskCAS(ctx, st.task.TaskID, st.task.ClaimEpoch, durable.TaskUpdate{
+		Status: &trDispatch.To,
+	})
+	if err != nil {
+		return true, err
+	}
+	st.task = updated
+	st.failureNote = res.FeedbackSummary
+	return false, nil
+}
+
+func intValuePtr(p *int64) int {
+	if p == nil {
+		return 0
+	}
+	return int(*p)
 }
 
 func (s *Service) handleTier0DeterministicFailure(
@@ -869,7 +1037,8 @@ func (s *Service) settleOrReleaseEpisodeBudget(ctx context.Context, st *episodeS
 	if st.reservationID == "" {
 		return
 	}
-	if releaseIfZero && st.totalUsage.CostUSD <= 0 {
+	actualUSD := st.totalUsage.CostUSD + st.reviewUsage.CostUSD
+	if releaseIfZero && actualUSD <= 0 {
 		_ = s.budget.Release(ctx, st.reservationID, st.task.ClaimEpoch)
 		return
 	}
@@ -881,7 +1050,7 @@ func (s *Service) settleOrReleaseEpisodeBudget(ctx context.Context, st *episodeS
 		ReservationID: st.reservationID,
 		RunID:         resRunID,
 		ClaimEpoch:    st.task.ClaimEpoch,
-		ActualUSD:     st.totalUsage.CostUSD,
+		ActualUSD:     actualUSD,
 	})
 }
 
@@ -1492,11 +1661,19 @@ func buildCompletionMeta(status agentruntime.RunStatus, usage core.LLMUsage, dec
 	case agentruntime.RunStateTimedOut:
 		meta.InfraError = "agent execution timed out: " + status.Error
 	case agentruntime.RunStateFailed:
+		if msg, ok := extractNeedsHumanInput(status.Error); ok {
+			meta.NeedsHumanInput = msg
+			return meta
+		}
 		if strings.Contains(status.Error, string(workflow.ErrorClassTerminalPolicy)) ||
 			strings.Contains(status.Error, "readonly_policy_violation") {
 			meta.PolicyError = status.Error
 		}
-	case agentruntime.RunStatePending, agentruntime.RunStateStarting, agentruntime.RunStateRunning, agentruntime.RunStateSucceeded:
+	case agentruntime.RunStateSucceeded:
+		if msg, ok := extractNeedsHumanInput(status.Error); ok {
+			meta.NeedsHumanInput = msg
+		}
+	case agentruntime.RunStatePending, agentruntime.RunStateStarting, agentruntime.RunStateRunning:
 	}
 	return meta
 }
@@ -1713,6 +1890,10 @@ func checkEarlyArtifactAbort(wsMeta episodeWorkspaceMeta, compMeta episodeComple
 	}
 	if compMeta.Cancelled {
 		base.Cancelled = true
+		return base, true
+	}
+	if compMeta.NeedsHumanInput != "" {
+		base.NeedsHumanInput = compMeta.NeedsHumanInput
 		return base, true
 	}
 	if compMeta.InfraError != "" {

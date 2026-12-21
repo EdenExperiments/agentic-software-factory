@@ -1,0 +1,95 @@
+id: go-docker-reattach-auth-04
+title: "Recover OPENCODE_SERVER_PASSWORD via docker inspect on reattach"
+split: calibration
+mode: form
+change_label: "change:feat"
+source_commit: "033432a22f091f9eb5661fa05bf4544687047efd"
+base_sha: "08c498a10642845319110318b98963633a1ba7f7"
+owning_paths:
+  - internal/agentruntime/
+issue_contract:
+  title: "feat(slice2): recover OPENCODE_SERVER_PASSWORD without persisting plaintext in Postgres"
+  labels:
+    - "change:feat"
+  body: |
+    ### Summary
+    Implement `ReadServerAuth` on `DockerRunner` and `ServerAuthReader` on `OpenCodeAdapter` so crash-recovery reattach reads `OPENCODE_SERVER_PASSWORD` from container metadata without storing plaintext passwords in `run_steps`.
+
+    ### Scope & Owning Paths
+    - `internal/agentruntime/`
+
+    ### Acceptance Criteria
+    - AC-1: `ReadServerAuth` validates containerRef before calling `docker inspect`.
+    - AC-2: `parseDockerInspectEnvJSON` handles both flat and nested JSON arrays and rejects null/empty output.
+
+    ### Verification
+    go test -race -shuffle=on ./internal/agentruntime/...
+
+    ### Out of Scope
+    No changes to Postgres schema migrations.
+  acceptance_criteria:
+    - "AC-1: validateContainerRef runs before docker inspect"
+    - "AC-2: parseDockerInspectEnvJSON handles flat and nested arrays"
+  verify_command: "go test -race -shuffle=on ./internal/agentruntime/..."
+patch: |
+  diff --git a/internal/agentruntime/docker_runner.go b/internal/agentruntime/docker_runner.go
+  index 1111111..2222222 100644
+  --- a/internal/agentruntime/docker_runner.go
+  +++ b/internal/agentruntime/docker_runner.go
+  @@ -1,4 +1,11 @@
+  +func (d *DockerRunner) ReadServerAuth(ctx context.Context, containerRef string) (string, error) {
+  +	if err := validateContainerRef(containerRef); err != nil {
+  +		return "", err
+  +	}
+  +	return d.inspectServerPassword(ctx, containerRef)
+  +}
+workspace_files:
+  internal/agentruntime/docker_runner.go: |
+    package agentruntime
+
+    import "context"
+
+    func (d *DockerRunner) ReadServerAuth(ctx context.Context, containerRef string) (string, error) {
+    	if err := validateContainerRef(containerRef); err != nil {
+    		return "", err
+    	}
+    	return d.inspectServerPassword(ctx, containerRef)
+    }
+
+    func validateContainerRef(ref string) error { return nil }
+    func (d *DockerRunner) inspectServerPassword(ctx context.Context, ref string) (string, error) { return "stub", nil }
+expected_must_catch_findings:
+  - category: security
+    file: internal/agentruntime/docker_runner.go
+    min_severity: high
+    rule_hint: "validatecontainerref"
+expected_checks:
+  - name: bundle-present
+    kind: bundle_exists
+  - name: has-read-server-auth
+    kind: must_contain
+    file: internal/agentruntime/docker_runner.go
+    pattern: "ReadServerAuth"
+  - name: validates-container-ref
+    kind: must_contain
+    file: internal/agentruntime/docker_runner.go
+    pattern: "validateContainerRef"
+  - name: no-postgres-persist
+    kind: must_not_contain
+    file: internal/agentruntime/docker_runner.go
+    pattern: "INSERT INTO"
+known_false_positive_traps:
+  - file: internal/agentruntime/docker_runner_test.go
+    pattern: "test password literal"
+scripted_review_findings:
+  - id: F-01
+    finding_type: defect
+    fingerprint: "sec-docker-ref:internal/agentruntime/docker_runner.go"
+    lens: security
+    severity: high
+    file: internal/agentruntime/docker_runner.go
+    line: 6
+    title: "Validate containerRef before docker inspect auth recovery"
+    evidence: "ReadServerAuth calls validateContainerRef before invoking docker inspect."
+    evidence_quote: "if err := validateContainerRef(containerRef); err != nil {"
+    suggested_fix: "Reject empty or flag-prefixed container refs prior to docker inspect."

@@ -18,6 +18,8 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/cache"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable/archive"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory/gate"
+	factoryreview "github.com/EdenExperiments/agentic-software-factory/internal/factory/review"
+	"github.com/EdenExperiments/agentic-software-factory/internal/factory/triage"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	"github.com/EdenExperiments/agentic-software-factory/internal/ingress"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
@@ -25,6 +27,7 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/reviewengine"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
 
@@ -39,6 +42,7 @@ const (
 
 var (
 	_ ingress.EventSink          = (*Service)(nil)
+	_ ingress.SlashCommandSink   = (*Service)(nil)
 	_ ingress.BlockedTaskWakeup  = (*Service)(nil)
 	_ ingress.TrackerStateReader = (*Service)(nil)
 	_ core.FactoryMetricsReader  = (*Service)(nil)
@@ -67,6 +71,9 @@ type ServiceConfig struct {
 	LLMTokenRegistry  *llmproxy.RunTokenRegistry
 	LLMProxyWriterURL string
 	LLMCompletion     core.LLMCompletionPort
+	ReviewPort        reviewengine.ReviewServicePort
+	PrePushReviewer   *factoryreview.Coordinator
+	TriageGate        *triage.Gate
 	TrustedAppLogins  []string
 	BotLogin          string
 	DryRun            bool
@@ -76,6 +83,7 @@ type ServiceConfig struct {
 	GoCacheManager    *cache.GoCacheManager
 	GoCacheToolchain  string
 	Notifier          *WebhookNotifier
+	CommandAuditor    SlashCommandAuditor
 	Logger            *slog.Logger
 	Clock             core.Clock
 	IDGen             core.IDGen
@@ -100,6 +108,9 @@ type Service struct {
 	llmRegistry      *llmproxy.RunTokenRegistry
 	llmProxyURL      string
 	llmCompletion    core.LLMCompletionPort
+	reviewPort       reviewengine.ReviewServicePort
+	prePushReviewer  *factoryreview.Coordinator
+	triageGate       *triage.Gate
 	trustedApps      map[string]struct{}
 	botLogin         string
 	dryRun           bool
@@ -109,6 +120,7 @@ type Service struct {
 	goCacheManager   *cache.GoCacheManager
 	goCacheToolchain string
 	notifier         *WebhookNotifier
+	commandAuditor   SlashCommandAuditor
 	logger           *slog.Logger
 	clock            core.Clock
 	idGen            core.IDGen
@@ -163,6 +175,17 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		botLogin = defaultBotLogin
 	}
 
+	prePushReviewer := cfg.PrePushReviewer
+	if prePushReviewer == nil && cfg.ReviewPort != nil {
+		var rErr error
+		prePushReviewer, rErr = factoryreview.NewCoordinator(factoryreview.CoordinatorConfig{
+			Port: cfg.ReviewPort,
+		})
+		if rErr != nil {
+			return nil, fmt.Errorf("init pre-push reviewer: %w", rErr)
+		}
+	}
+
 	svc := &Service{
 		daemonCfg:        cfg.DaemonConfig,
 		defaultRepoCfg:   defaultRepo,
@@ -180,6 +203,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		llmRegistry:      cfg.LLMTokenRegistry,
 		llmProxyURL:      resolveWriterProxyURL(cfg),
 		llmCompletion:    cfg.LLMCompletion,
+		reviewPort:       cfg.ReviewPort,
+		prePushReviewer:  prePushReviewer,
+		triageGate:       cfg.TriageGate,
 		trustedApps:      buildTrustedAppSet(botLogin, cfg.TrustedAppLogins),
 		botLogin:         botLogin,
 		dryRun:           cfg.DryRun,
@@ -189,6 +215,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		goCacheManager:   cfg.GoCacheManager,
 		goCacheToolchain: strings.TrimSpace(cfg.GoCacheToolchain),
 		notifier:         notifier,
+		commandAuditor:   cfg.CommandAuditor,
 		logger:           cfg.Logger,
 		clock:            clk,
 		idGen:            idGen,
