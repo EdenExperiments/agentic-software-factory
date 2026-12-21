@@ -32,6 +32,7 @@ const (
 var (
 	_ agentruntime.AgentExecutionPort = (*OpenCodeAdapter)(nil)
 	_ ContainerLauncher               = (*agentruntime.DockerRunner)(nil)
+	_ ServerAuthReader                = (*agentruntime.DockerRunner)(nil)
 )
 
 // ContainerLauncher abstracts Docker sandbox operations needed by OpenCodeAdapter.
@@ -40,6 +41,13 @@ type ContainerLauncher interface {
 	LaunchOpenCodeServe(ctx context.Context, opts agentruntime.OpenCodeServeOptions) (agentruntime.OpenCodeServeHandle, error)
 	StopAndRemove(ctx context.Context, containerRef string) error
 	InspectContainerBridgeIP(ctx context.Context, containerRef, networkName string) (string, error)
+}
+
+// ServerAuthReader recovers the per-run OPENCODE_SERVER_PASSWORD for an existing
+// container during crash-recovery Reattach without persisting plaintext credentials
+// in Postgres run_steps. *agentruntime.DockerRunner satisfies ServerAuthReader directly.
+type ServerAuthReader interface {
+	ReadServerAuth(ctx context.Context, containerRef string) (string, error)
 }
 
 // AuthoritativeUsageReader queries host-side authoritative LLM usage (such as
@@ -51,6 +59,7 @@ type AuthoritativeUsageReader interface {
 // AdapterConfig configures OpenCodeAdapter.
 type AdapterConfig struct {
 	Launcher             ContainerLauncher
+	ServerAuthReader     ServerAuthReader
 	UsageReader          AuthoritativeUsageReader
 	HTTPClient           *http.Client
 	StreamHTTPClient     *http.Client
@@ -67,12 +76,13 @@ type AdapterConfig struct {
 
 // OpenCodeAdapter executes agent runs inside hardened `opencode serve` containers.
 type OpenCodeAdapter struct {
-	cfg           AdapterConfig
-	launcher      ContainerLauncher
-	usageReader   AuthoritativeUsageReader
-	defaultModels []agentruntime.ModelInfo
-	authGen       func() (string, error)
-	now           func() time.Time
+	cfg              AdapterConfig
+	launcher         ContainerLauncher
+	serverAuthReader ServerAuthReader
+	usageReader      AuthoritativeUsageReader
+	defaultModels    []agentruntime.ModelInfo
+	authGen          func() (string, error)
+	now              func() time.Time
 
 	mu           sync.Mutex
 	runs         map[string]*managedRun
@@ -128,13 +138,14 @@ func NewAdapter(cfg AdapterConfig) (*OpenCodeAdapter, error) {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &OpenCodeAdapter{
-		cfg:           cfg,
-		launcher:      cfg.Launcher,
-		usageReader:   cfg.UsageReader,
-		defaultModels: models,
-		authGen:       authGen,
-		now:           nowFn,
-		runs:          make(map[string]*managedRun),
+		cfg:              cfg,
+		launcher:         cfg.Launcher,
+		serverAuthReader: cfg.ServerAuthReader,
+		usageReader:      cfg.UsageReader,
+		defaultModels:    models,
+		authGen:          authGen,
+		now:              nowFn,
+		runs:             make(map[string]*managedRun),
 	}, nil
 }
 
@@ -555,7 +566,11 @@ func (a *OpenCodeAdapter) Reattach(ctx context.Context, handle agentruntime.RunH
 	if err != nil {
 		return err
 	}
-	client, err := a.newClientForEndpoint(endpoint, serverAuth)
+	resolvedAuth, err := a.resolveReattachServerAuth(ctx, handle, serverAuth)
+	if err != nil {
+		return err
+	}
+	client, err := a.newClientForEndpoint(endpoint, resolvedAuth)
 	if err != nil {
 		return err
 	}
@@ -568,7 +583,48 @@ func (a *OpenCodeAdapter) Reattach(ctx context.Context, handle agentruntime.RunH
 		}
 	}
 
+	handle.ServerAuth = resolvedAuth
 	return a.attachExistingStream(ctx, handle, endpoint, client)
+}
+
+func (a *OpenCodeAdapter) resolveReattachServerAuth(ctx context.Context, handle agentruntime.RunHandle, explicitAuth string) (string, error) {
+	if trimmed := strings.TrimSpace(explicitAuth); trimmed != "" {
+		return trimmed, nil
+	}
+	if trimmed := strings.TrimSpace(handle.ServerAuth); trimmed != "" {
+		return trimmed, nil
+	}
+	reader := a.serverAuthReader
+	if reader == nil {
+		if r, ok := a.launcher.(ServerAuthReader); ok {
+			reader = r
+		}
+	}
+	if reader == nil {
+		return "", workflow.NewWorkflowError(
+			workflow.ErrorClassTerminalPolicy,
+			"reattach_missing_server_auth",
+			"reattach requires OPENCODE_SERVER_PASSWORD or a ServerAuthReader",
+			nil,
+		)
+	}
+	ref := firstNonEmpty(handle.ContainerID, handle.ContainerName)
+	if ref == "" {
+		return "", errors.New("reattach server auth lookup requires ContainerID or ContainerName")
+	}
+	val, err := reader.ReadServerAuth(ctx, ref)
+	if err != nil {
+		return "", fmt.Errorf("reattach server auth lookup failed: %w", err)
+	}
+	if trimmed := strings.TrimSpace(val); trimmed != "" {
+		return trimmed, nil
+	}
+	return "", workflow.NewWorkflowError(
+		workflow.ErrorClassTransientInfra,
+		"reattach_empty_server_auth",
+		"reattach server auth lookup returned empty OPENCODE_SERVER_PASSWORD",
+		nil,
+	)
 }
 
 func (a *OpenCodeAdapter) hasRun(runID string) bool {
@@ -1035,6 +1091,7 @@ func buildRunHandle(req agentruntime.RunRequest, serveHandle agentruntime.OpenCo
 		BridgeNetwork: serveHandle.BridgeNetwork,
 		BridgeIP:      serveHandle.BridgeIP,
 		Endpoint:      serveHandle.Endpoint,
+		ServerAuth:    serveHandle.ServerAuth,
 		StartedAt:     serveHandle.StartedAt,
 	}
 }

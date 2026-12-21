@@ -107,11 +107,11 @@ type PostgresBackendConfig struct {
 // PostgresBackend implements Backend over factory_role Postgres tables, River,
 // and ops.slot_leases via internal/durable.
 type PostgresBackend struct {
-	pool     *pgxpool.Pool
-	tasks    *durable.TaskStore
-	steps    *durable.StepStore
-	slots    SlotLeaser
-	host     *durable.RiverHost
+	pool  *pgxpool.Pool
+	tasks *durable.TaskStore
+	steps *durable.StepStore
+	slots SlotLeaser
+	host  *durable.RiverHost
 }
 
 // NewPostgresBackend constructs a validated PostgresBackend from cfg.
@@ -123,17 +123,14 @@ func NewPostgresBackend(cfg PostgresBackendConfig) (*PostgresBackend, error) {
 	if cfg.RiverHost == nil {
 		return nil, errors.New("postgres backend: RiverHost is required")
 	}
-	var slots SlotLeaser
-	if cfg.SlotLeaser != nil {
-		slots = cfg.SlotLeaser
-	} else {
-		slots = newMemorySlotTracker(2, 1, wallClock{})
+	if cfg.SlotLeaser == nil {
+		return nil, errors.New("postgres backend: SlotLeaser is required")
 	}
 	return &PostgresBackend{
 		pool:  cfg.FactoryPool,
 		tasks: taskStore,
 		steps: stepStore,
-		slots: slots,
+		slots: cfg.SlotLeaser,
 		host:  cfg.RiverHost,
 	}, nil
 }
@@ -719,7 +716,9 @@ func (m *MemoryBackend) ClaimAndEnqueue(ctx context.Context, req durable.ClaimAn
 	m.mu.Unlock()
 
 	if epArgs, ok := req.JobArgs.(EpisodeJobArgs); ok && handler != nil && !draining {
-		m.dispatchEpisode(ctx, handler, epArgs)
+		if err := m.dispatchEpisode(ctx, handler, epArgs); err != nil {
+			return durable.ClaimAndEnqueueResult{}, err
+		}
 	}
 	return durable.ClaimAndEnqueueResult{
 		Task:       persisted,
@@ -779,16 +778,16 @@ func (m *MemoryBackend) applyClaimTaskLocked(req durable.ClaimAndEnqueueRequest)
 	return m.transitionTaskCASLocked(req.Task.TaskID, *req.ExpectedEpoch, upd)
 }
 
-func (m *MemoryBackend) dispatchEpisode(ctx context.Context, handler func(context.Context, EpisodeJobArgs) error, args EpisodeJobArgs) {
+func (m *MemoryBackend) dispatchEpisode(ctx context.Context, handler func(context.Context, EpisodeJobArgs) error, args EpisodeJobArgs) error {
 	if m.syncDispatch {
-		_ = handler(ctx, args)
-		return
+		return handler(ctx, args)
 	}
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		_ = handler(m.baseCtx, args)
 	}()
+	return nil
 }
 
 // CompleteClaimCAS transitions an active claim to completed if claim_epoch matches.
@@ -1214,7 +1213,9 @@ func (m *MemoryBackend) EnqueueEpisode(ctx context.Context, _ config.Lane, args 
 
 	jobID := m.nextJob.Add(1)
 	if handler != nil && !draining {
-		m.dispatchEpisode(ctx, handler, args)
+		if err := m.dispatchEpisode(ctx, handler, args); err != nil {
+			return jobID, err
+		}
 	}
 	return jobID, nil
 }

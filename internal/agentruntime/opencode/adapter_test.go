@@ -397,3 +397,163 @@ func seedSessionState(t *testing.T, dir, sessID string) {
 		t.Fatalf("write seed session: %v", err)
 	}
 }
+
+type fakeServerAuthReader struct {
+	mu    sync.Mutex
+	calls []string
+	val   string
+	err   error
+}
+
+func (f *fakeServerAuthReader) ReadServerAuth(_ context.Context, containerRef string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, containerRef)
+	return f.val, f.err
+}
+
+type authLauncher struct {
+	fakeLauncher
+	authVal string
+	authErr error
+	calls   int
+}
+
+func (l *authLauncher) ReadServerAuth(_ context.Context, _ string) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls++
+	return l.authVal, l.authErr
+}
+
+func TestOpenCodeAdapter_BuildRunHandleAndReattachAuthRecovery(t *testing.T) {
+	t.Parallel()
+
+	assertBuildRunHandleAuth(t)
+
+	wantAuth := "recovered-" + "123"
+	srv := newBasicAuthReattachServer(wantAuth)
+	defer srv.Close()
+
+	baseHandle := agentruntime.RunHandle{
+		RunID:         "run-auth-1",
+		Scope:         agentruntime.RunScopeWriter,
+		ContainerID:   "cid-auth-1",
+		ContainerName: "factory-oc-run-auth-1",
+		SessionID:     "sess-reattach-1",
+		Endpoint:      srv.URL,
+	}
+
+	assertReattachAuthSuccessPaths(t, srv, baseHandle, wantAuth)
+	assertReattachAuthFailClosed(t, srv, baseHandle)
+}
+
+func assertBuildRunHandleAuth(t *testing.T) {
+	t.Helper()
+	inMemVal := "in-memory-" + "val"
+	built := buildRunHandle(
+		agentruntime.RunRequest{RunID: "run-h1", Scope: agentruntime.RunScopeWriter},
+		agentruntime.OpenCodeServeHandle{
+			ContainerID:   "cid-h1",
+			ContainerName: "factory-oc-run-h1",
+			Endpoint:      "http://10.200.28.50:4096",
+			ServerAuth:    inMemVal,
+		},
+		"sess-h1",
+	)
+	if built.ServerAuth != inMemVal {
+		t.Fatalf("buildRunHandle omitted ServerAuth: %q", built.ServerAuth)
+	}
+	raw, err := json.Marshal(built)
+	if err != nil {
+		t.Fatalf("marshal handle: %v", err)
+	}
+	if strings.Contains(string(raw), inMemVal) {
+		t.Fatalf("RunHandle JSON leaked ServerAuth: %s", string(raw))
+	}
+}
+
+func assertReattachAuthSuccessPaths(t *testing.T, srv *httptest.Server, baseHandle agentruntime.RunHandle, wantAuth string) {
+	t.Helper()
+
+	hMem := baseHandle
+	hMem.ServerAuth = wantAuth
+	aMem, err := NewAdapter(AdapterConfig{Launcher: &fakeLauncher{}, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewAdapter mem: %v", err)
+	}
+	if err := aMem.Reattach(t.Context(), hMem, ""); err != nil {
+		t.Fatalf("Reattach with handle.ServerAuth failed: %v", err)
+	}
+
+	reader := &fakeServerAuthReader{val: wantAuth}
+	aReader, err := NewAdapter(AdapterConfig{Launcher: &fakeLauncher{}, ServerAuthReader: reader, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewAdapter reader: %v", err)
+	}
+	if err := aReader.Reattach(t.Context(), baseHandle, ""); err != nil {
+		t.Fatalf("Reattach with ServerAuthReader failed: %v", err)
+	}
+	if len(reader.calls) != 1 || reader.calls[0] != "cid-auth-1" {
+		t.Fatalf("unexpected ReadServerAuth calls: %v", reader.calls)
+	}
+
+	al := &authLauncher{authVal: wantAuth}
+	aLauncher, err := NewAdapter(AdapterConfig{Launcher: al, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewAdapter launcher: %v", err)
+	}
+	if err := aLauncher.Reattach(t.Context(), baseHandle, ""); err != nil {
+		t.Fatalf("Reattach with launcher ServerAuthReader failed: %v", err)
+	}
+	if al.calls != 1 {
+		t.Fatalf("expected 1 ReadServerAuth call on launcher, got %d", al.calls)
+	}
+}
+
+func assertReattachAuthFailClosed(t *testing.T, srv *httptest.Server, baseHandle agentruntime.RunHandle) {
+	t.Helper()
+
+	aNone, err := NewAdapter(AdapterConfig{Launcher: &fakeLauncher{}, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewAdapter none: %v", err)
+	}
+	if err := aNone.Reattach(t.Context(), baseHandle, ""); err == nil {
+		t.Fatal("expected Reattach to fail closed without ServerAuth or ServerAuthReader")
+	}
+
+	for _, r := range []*fakeServerAuthReader{{err: errors.New("inspect failed")}, {val: "  "}} {
+		aFail, err := NewAdapter(AdapterConfig{Launcher: &fakeLauncher{}, ServerAuthReader: r, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("NewAdapter fail: %v", err)
+		}
+		if err := aFail.Reattach(t.Context(), baseHandle, ""); err == nil {
+			t.Fatal("expected Reattach to fail closed when reader fails/returns empty")
+		}
+	}
+}
+
+func newBasicAuthReattachServer(wantAuth string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "opencode" || pass != wantAuth {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/global/health":
+			_, _ = io.WriteString(w, `{"healthy":true}`)
+		case "/session/sess-reattach-1":
+			_, _ = io.WriteString(w, `{"id":"sess-reattach-1"}`)
+		case "/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			_, _ = io.WriteString(w, `data: {"type":"session.idle","properties":{"sessionID":"sess-reattach-1"}}`+"\n\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}

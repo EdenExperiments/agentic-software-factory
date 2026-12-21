@@ -192,9 +192,13 @@ func (s *Service) publishConvergedEpisode(ctx context.Context, st *episodeState,
 		return err
 	}
 
+	runID := st.currentRunID
+	if runID == "" {
+		runID = stringValue(st.task.ActiveRunID)
+	}
 	prBody := BuildPRBody(PRBodyInput{
 		TaskID:         st.task.TaskID,
-		RunID:          st.task.TaskID,
+		RunID:          runID,
 		Repo:           st.repo.String(),
 		IssueNumber:    st.issue.Number,
 		IssueTitle:     st.issue.Title,
@@ -209,6 +213,7 @@ func (s *Service) publishConvergedEpisode(ctx context.Context, st *episodeState,
 		ModelTier:      string(st.modelTier),
 		Attempts:       st.attemptsRun,
 		PromptHash:     st.promptHash,
+		AddedTests:     payload.AddedTests,
 		SecretLiterals: slicesClone(st.runCreds),
 	})
 

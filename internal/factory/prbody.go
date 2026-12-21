@@ -50,6 +50,7 @@ type PRBodyInput struct {
 	PromptHash     string
 	Risk           *RiskAssessment
 	ACEvidenceMap  map[string]ACEvidence
+	AddedTests     []string
 	SecretLiterals []string
 }
 
@@ -202,12 +203,12 @@ func writeACMatrixSection(b *strings.Builder, in PRBodyInput) {
 	b.WriteString("| --- | --- | --- | --- |\n")
 
 	if in.Contract == nil || len(in.Contract.AcceptanceCriteria) == 0 {
-		b.WriteString("| — | No acceptance criteria specified | " + inferImplCell(in.Gate.Diff) + " | " + inferVerifyCell(in.Gate.Diff, nil) + " |\n\n")
+		b.WriteString("| — | No acceptance criteria specified | " + inferImplCell(in.Gate.Diff) + " | " + inferVerifyCell(in.Gate.Diff, in.AddedTests, nil) + " |\n\n")
 		return
 	}
 
 	defaultImpl := inferImplCell(in.Gate.Diff)
-	defaultTest := inferVerifyCell(in.Gate.Diff, in.Contract.Verification)
+	defaultTest := inferVerifyCell(in.Gate.Diff, in.AddedTests, in.Contract.Verification)
 	for _, ac := range in.Contract.AcceptanceCriteria {
 		impl := defaultImpl
 		verify := defaultTest
@@ -250,8 +251,11 @@ func inferImplCell(diff gate.DiffSummary) string {
 	return strings.Join(prod, ", ")
 }
 
-func inferVerifyCell(diff gate.DiffSummary, verifyCmds []string) string {
-	tests := extractAddedTestNames(diff.RawDiff)
+func inferVerifyCell(diff gate.DiffSummary, addedTests, verifyCmds []string) string {
+	tests := addedTests
+	if len(tests) == 0 {
+		tests = extractAddedTestNames(diff.RawDiff)
+	}
 	if len(tests) > 0 {
 		if len(tests) > 3 {
 			return strings.Join(tests[:3], ", ") + fmt.Sprintf(" (+%d more)", len(tests)-3)

@@ -374,6 +374,7 @@ type RunHandle struct {
 	BridgeNetwork string            `json:"bridge_network,omitempty"`
 	BridgeIP      string            `json:"bridge_ip,omitempty"`
 	Endpoint      string            `json:"endpoint,omitempty"`
+	ServerAuth    string            `json:"-"`
 	StartedAt     time.Time         `json:"started_at"`
 	Reattached    bool              `json:"reattached,omitempty"`
 }

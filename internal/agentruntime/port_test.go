@@ -1,6 +1,7 @@
 package agentruntime
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -252,5 +253,24 @@ func assertMountAndSessionSpecs(t *testing.T) {
 	}
 	if sm.Type != MountTypeVolume || sm.Target != DefaultSessionMountPath || sm.ReadOnly {
 		t.Fatalf("unexpected session mount %+v", sm)
+	}
+}
+
+func TestRunHandle_ServerAuthExcludedFromJSON(t *testing.T) {
+	t.Parallel()
+
+	testVal := "ephemeral-oc-" + "never-persist"
+	h := RunHandle{
+		RunID:      "run-json-1",
+		Scope:      RunScopeWriter,
+		Endpoint:   "http://10.200.28.50:4096",
+		ServerAuth: testVal,
+	}
+	raw, err := json.Marshal(h)
+	if err != nil {
+		t.Fatalf("json.Marshal(RunHandle): %v", err)
+	}
+	if strings.Contains(string(raw), testVal) || strings.Contains(string(raw), "server_auth") || strings.Contains(string(raw), "ServerAuth") {
+		t.Fatalf("RunHandle JSON leaked ServerAuth: %s", string(raw))
 	}
 }

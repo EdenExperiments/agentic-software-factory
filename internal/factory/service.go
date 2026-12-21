@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/cache"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable/archive"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory/gate"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
@@ -72,6 +73,8 @@ type ServiceConfig struct {
 	DataDir           string
 	GoModCacheDir     string
 	GoCacheSeedDir    string
+	GoCacheManager    *cache.GoCacheManager
+	GoCacheToolchain  string
 	Notifier          *WebhookNotifier
 	Logger            *slog.Logger
 	Clock             core.Clock
@@ -81,33 +84,35 @@ type ServiceConfig struct {
 // Service orchestrates Task intake, 10-step dispatch gating, durable River episodes,
 // Tier-0/0.5 verification, idempotent git push & PR creation, and factory metrics.
 type Service struct {
-	daemonCfg      config.DaemonConfig
-	defaultRepoCfg config.RepoConfig
-	backend        Backend
-	gitForge       forge.GitForgePort
-	workTracker    forge.WorkTrackerPort
-	agent          agentruntime.AgentExecutionPort
-	budget         core.BudgetPort
-	opsState       core.OpsStatePort
-	artifacts      core.ArtifactStorePort
-	gatePipeline   *gate.Pipeline
-	autoFixRunner  *agentruntime.AutoFixerRunner
-	gitPusher      GitPusher
-	gitAuthFn      TokenProvider
-	llmRegistry    *llmproxy.RunTokenRegistry
-	llmProxyURL    string
-	llmCompletion  core.LLMCompletionPort
-	trustedApps    map[string]struct{}
-	botLogin       string
-	dryRun         bool
-	dataDir        string
-	goModCacheDir  string
-	goCacheSeedDir string
-	notifier       *WebhookNotifier
-	logger         *slog.Logger
-	clock          core.Clock
-	idGen          core.IDGen
-	metrics        *MetricsTracker
+	daemonCfg        config.DaemonConfig
+	defaultRepoCfg   config.RepoConfig
+	backend          Backend
+	gitForge         forge.GitForgePort
+	workTracker      forge.WorkTrackerPort
+	agent            agentruntime.AgentExecutionPort
+	budget           core.BudgetPort
+	opsState         core.OpsStatePort
+	artifacts        core.ArtifactStorePort
+	gatePipeline     *gate.Pipeline
+	autoFixRunner    *agentruntime.AutoFixerRunner
+	gitPusher        GitPusher
+	gitAuthFn        TokenProvider
+	llmRegistry      *llmproxy.RunTokenRegistry
+	llmProxyURL      string
+	llmCompletion    core.LLMCompletionPort
+	trustedApps      map[string]struct{}
+	botLogin         string
+	dryRun           bool
+	dataDir          string
+	goModCacheDir    string
+	goCacheSeedDir   string
+	goCacheManager   *cache.GoCacheManager
+	goCacheToolchain string
+	notifier         *WebhookNotifier
+	logger           *slog.Logger
+	clock            core.Clock
+	idGen            core.IDGen
+	metrics          *MetricsTracker
 }
 
 type episodeHandlerSetter interface {
@@ -159,33 +164,35 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 
 	svc := &Service{
-		daemonCfg:      cfg.DaemonConfig,
-		defaultRepoCfg: defaultRepo,
-		backend:        cfg.Backend,
-		gitForge:       cfg.GitForge,
-		workTracker:    cfg.WorkTracker,
-		agent:          cfg.Agent,
-		budget:         cfg.Budget,
-		opsState:       cfg.OpsState,
-		artifacts:      artifacts,
-		gatePipeline:   pipeline,
-		autoFixRunner:  agentruntime.NewAutoFixerRunner(cfg.AutoFixExecutor),
-		gitPusher:      pusher,
-		gitAuthFn:      cfg.TokenProvider,
-		llmRegistry:    cfg.LLMTokenRegistry,
-		llmProxyURL:    resolveWriterProxyURL(cfg),
-		llmCompletion:  cfg.LLMCompletion,
-		trustedApps:    buildTrustedAppSet(botLogin, cfg.TrustedAppLogins),
-		botLogin:       botLogin,
-		dryRun:         cfg.DryRun,
-		dataDir:        dataDir,
-		goModCacheDir:  strings.TrimSpace(cfg.GoModCacheDir),
-		goCacheSeedDir: strings.TrimSpace(cfg.GoCacheSeedDir),
-		notifier:       notifier,
-		logger:         cfg.Logger,
-		clock:          clk,
-		idGen:          idGen,
-		metrics:        NewMetricsTracker(),
+		daemonCfg:        cfg.DaemonConfig,
+		defaultRepoCfg:   defaultRepo,
+		backend:          cfg.Backend,
+		gitForge:         cfg.GitForge,
+		workTracker:      cfg.WorkTracker,
+		agent:            cfg.Agent,
+		budget:           cfg.Budget,
+		opsState:         cfg.OpsState,
+		artifacts:        artifacts,
+		gatePipeline:     pipeline,
+		autoFixRunner:    agentruntime.NewAutoFixerRunner(cfg.AutoFixExecutor),
+		gitPusher:        pusher,
+		gitAuthFn:        cfg.TokenProvider,
+		llmRegistry:      cfg.LLMTokenRegistry,
+		llmProxyURL:      resolveWriterProxyURL(cfg),
+		llmCompletion:    cfg.LLMCompletion,
+		trustedApps:      buildTrustedAppSet(botLogin, cfg.TrustedAppLogins),
+		botLogin:         botLogin,
+		dryRun:           cfg.DryRun,
+		dataDir:          dataDir,
+		goModCacheDir:    strings.TrimSpace(cfg.GoModCacheDir),
+		goCacheSeedDir:   strings.TrimSpace(cfg.GoCacheSeedDir),
+		goCacheManager:   cfg.GoCacheManager,
+		goCacheToolchain: strings.TrimSpace(cfg.GoCacheToolchain),
+		notifier:         notifier,
+		logger:           cfg.Logger,
+		clock:            clk,
+		idGen:            idGen,
+		metrics:          NewMetricsTracker(),
 	}
 
 	if setter, ok := cfg.Backend.(episodeHandlerSetter); ok {

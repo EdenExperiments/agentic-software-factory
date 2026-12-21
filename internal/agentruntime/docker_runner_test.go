@@ -942,3 +942,71 @@ func assertTmpfsPermissions(t *testing.T, args []string, customGoCache bool) {
 		t.Fatalf("unexpected tmpfs flags (sawTmp=%v sawHome=%v sawGoCache=%v customGoCache=%v) in %v", sawTmp, sawHome, sawGoCache, customGoCache, args)
 	}
 }
+
+func TestDockerRunner_ReadServerAuth(t *testing.T) {
+	t.Parallel()
+
+	t.Run("flat env array and equals in value", func(t *testing.T) {
+		t.Parallel()
+		testAuthVal := "pw-abc" + "=def=="
+		envJSON, _ := json.Marshal([]string{"FOO=bar", "OPENCODE_SERVER_PASSWORD=" + testAuthVal})
+		fake := &splitFakeDockerRunner{
+			runHandler: func(_ context.Context, name string, args []string) ([]byte, error) {
+				want := []string{"inspect", "--format", "{{json .Config.Env}}", "factory-oc-run-1"}
+				if name != "docker" || !slices.Equal(args, want) {
+					t.Fatalf("unexpected docker call: %s %v", name, args)
+				}
+				return envJSON, nil
+			},
+		}
+		dr := mustNewTestDockerRunner(t, fake, DockerRunnerConfig{DefaultUser: "1000:1000"})
+		got, err := dr.ReadServerAuth(t.Context(), "factory-oc-run-1")
+		if err != nil || got != testAuthVal {
+			t.Fatalf("ReadServerAuth = (%q, %v), want %q", got, err, testAuthVal)
+		}
+	})
+
+	t.Run("nested env array", func(t *testing.T) {
+		t.Parallel()
+		envJSON, _ := json.Marshal([][]string{{"OPENCODE_SERVER_PASSWORD=nested-pw"}})
+		fake := &splitFakeDockerRunner{
+			runHandler: func(_ context.Context, _ string, _ []string) ([]byte, error) { return envJSON, nil },
+		}
+		dr := mustNewTestDockerRunner(t, fake, DockerRunnerConfig{DefaultUser: "1000:1000"})
+		got, err := dr.ReadServerAuth(t.Context(), "cid-1")
+		if err != nil || got != "nested-pw" {
+			t.Fatalf("ReadServerAuth = (%q, %v), want nested-pw", got, err)
+		}
+	})
+
+	t.Run("fail closed cases without leaking raw env", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			ref  string
+			out  []byte
+			err  error
+		}{
+			{name: "invalid ref", ref: "--inject"},
+			{name: "inspect err", ref: "cid-1", err: errors.New("no such container")},
+			{name: "empty output", ref: "cid-1", out: nil},
+			{name: "null output", ref: "cid-1", out: []byte("null")},
+			{name: "bad json", ref: "cid-1", out: []byte(`{"OTHER_SECRET":"should-not-leak"}`)},
+			{name: "missing key", ref: "cid-1", out: []byte(`["OTHER_SECRET=should-not-leak"]`)},
+			{name: "empty value", ref: "cid-1", out: []byte(`["OPENCODE_SERVER_PASSWORD=  "]`)},
+		}
+		for _, tc := range cases {
+			fake := &splitFakeDockerRunner{
+				runHandler: func(_ context.Context, _ string, _ []string) ([]byte, error) {
+					return tc.out, tc.err
+				},
+			}
+			dr := mustNewTestDockerRunner(t, fake, DockerRunnerConfig{DefaultUser: "1000:1000"})
+			if got, err := dr.ReadServerAuth(t.Context(), tc.ref); err == nil {
+				t.Fatalf("%s: expected error, got %q", tc.name, got)
+			} else if strings.Contains(err.Error(), "should-not-leak") {
+				t.Fatalf("%s: error leaked raw env value: %v", tc.name, err)
+			}
+		}
+	})
+}

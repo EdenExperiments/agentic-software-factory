@@ -567,6 +567,76 @@ func extractContainerNetworkIP(raw []byte, networkName string) (string, error) {
 	return addr.String(), nil
 }
 
+const openCodeServerPasswordEnv = "OPENCODE_SERVER_PASSWORD"
+
+// ReadServerAuth inspects containerRef's environment on the host Docker daemon
+// to recover OPENCODE_SERVER_PASSWORD during crash-recovery Reattach without
+// persisting plaintext credentials in Postgres run_steps or logs.
+// It satisfies opencode.ServerAuthReader.
+func (d *DockerRunner) ReadServerAuth(ctx context.Context, containerRef string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateContainerRef(containerRef); err != nil {
+		return "", err
+	}
+	ref := strings.TrimSpace(containerRef)
+	out, err := d.runner.Run(ctx, "docker", "inspect", "--format", "{{json .Config.Env}}", ref)
+	if err != nil {
+		return "", workflow.NewWorkflowError(
+			workflow.ErrorClassTransientInfra,
+			"docker_inspect_env_failed",
+			fmt.Sprintf("failed to inspect container %s environment for opencode server auth", ref),
+			err,
+		)
+	}
+	envList, err := parseDockerInspectEnvJSON(out)
+	if err != nil {
+		return "", workflow.NewWorkflowError(
+			workflow.ErrorClassTransientInfra,
+			"docker_inspect_env_invalid",
+			fmt.Sprintf("failed to parse container %s environment", ref),
+			err,
+		)
+	}
+	val, found := lookupEnvEntry(envList, openCodeServerPasswordEnv)
+	if !found || strings.TrimSpace(val) == "" {
+		return "", workflow.NewWorkflowError(
+			workflow.ErrorClassTransientInfra,
+			"opencode_server_auth_missing",
+			fmt.Sprintf("container %s environment is missing %s", ref, openCodeServerPasswordEnv),
+			nil,
+		)
+	}
+	return val, nil
+}
+
+func parseDockerInspectEnvJSON(raw []byte) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("empty container env output")
+	}
+	var envList []string
+	if err := json.Unmarshal(trimmed, &envList); err == nil {
+		return envList, nil
+	}
+	var nested [][]string
+	if err := json.Unmarshal(trimmed, &nested); err == nil && len(nested) > 0 {
+		return nested[0], nil
+	}
+	return nil, errors.New("unexpected container env JSON shape")
+}
+
+func lookupEnvEntry(entries []string, key string) (string, bool) {
+	prefix := key + "="
+	for _, entry := range entries {
+		if strings.HasPrefix(entry, prefix) {
+			return entry[len(prefix):], true
+		}
+	}
+	return "", false
+}
+
 // ProbeHealth polls GET http://<bridgeIP>:<port><healthPath> with explicit HTTP
 // request timeouts until OpenCode reports healthy or timeout/ctx expires.
 func (d *DockerRunner) ProbeHealth(
@@ -662,17 +732,17 @@ func (d *DockerRunner) pollHealthLoop(
 		cause = probeCtx.Err()
 	}
 	return HealthCheckResult{
-		Healthy:    false,
-		Endpoint:   targetURL,
-		StatusCode: lastStatus,
-		Attempts:   attempts,
-		Latency:    d.cfg.Now().Sub(start),
-	}, workflow.NewWorkflowError(
-		workflow.ErrorClassTransientInfra,
-		"opencode_health_timeout",
-		fmt.Sprintf("opencode health probe %s failed after %d attempt(s)", targetURL, attempts),
-		cause,
-	)
+			Healthy:    false,
+			Endpoint:   targetURL,
+			StatusCode: lastStatus,
+			Attempts:   attempts,
+			Latency:    d.cfg.Now().Sub(start),
+		}, workflow.NewWorkflowError(
+			workflow.ErrorClassTransientInfra,
+			"opencode_health_timeout",
+			fmt.Sprintf("opencode health probe %s failed after %d attempt(s)", targetURL, attempts),
+			cause,
+		)
 }
 
 func (d *DockerRunner) probeHealthOnce(

@@ -632,11 +632,15 @@ func (s *Service) cancelInFlightRun(ctx context.Context, repo forge.RepoID, task
 			PendingLane: task.PendingLane,
 		})
 		if err == nil {
-			_, _ = s.backend.TransitionTaskCAS(ctx, task.TaskID, task.ClaimEpoch, durable.TaskUpdate{
+			updated, casErr := s.backend.TransitionTaskCAS(ctx, task.TaskID, task.ClaimEpoch, durable.TaskUpdate{
 				Status:           &trDone.To,
 				ClearActiveRunID: true,
 				LastEventAt:      optionalTimePtr(occurredAt),
 			})
+			if casErr == nil {
+				task = updated
+			}
+			s.cleanupCancelledEpochArtifacts(ctx, repo, task)
 			s.syncIssueLabels(ctx, repo, task.IssueNumber, trDone.AddLabels, trDone.RemoveLabels)
 			s.cancelActiveRepoClaim(ctx, repo, task.IssueNumber, task.ClaimEpoch)
 		}
@@ -724,7 +728,11 @@ func (s *Service) prepareDispatchInputs(
 	}
 
 	taskID, claimEpoch, expectedSnap := taskIdentityForDispatch(repo.String(), issue.Number, existing)
-	laneEst := estimateLaneBudget(s.daemonCfg, previewCfg, riskTier)
+	estLane := config.LaneWriter
+	if existing != nil && existing.PendingLane != "" {
+		estLane = config.Lane(existing.PendingLane)
+	}
+	laneEst := estimateLaneBudget(s.daemonCfg, previewCfg, estLane, riskTier)
 
 	return dispatchInputs{
 		repoMeta:    repoMeta,
@@ -1160,9 +1168,11 @@ func (s *Service) claimAndDispatchTask(
 	runIDStr := runID.String()
 	claimID := s.nextID("claim")
 
+	s.syncIssueLabels(ctx, repo, issue.Number, tr.AddLabels, tr.RemoveLabels)
 	req := buildClaimRequest(existing, taskID, repo.String(), issue.Number, tr, epoch, gateRes, branchName, baseBranch, runIDStr, claimID, round, occurredAt)
 	_, err = s.backend.ClaimAndEnqueue(ctx, req)
 	if err != nil {
+		s.syncIssueLabels(ctx, repo, issue.Number, nil, tr.AddLabels)
 		if errors.Is(err, durable.ErrOwningPathsConflict) {
 			return s.persistQueuedState(ctx, repo, issue, existing, gateRes.Contract, gateRes.SnapshotHash, occurredAt)
 		}
@@ -1171,7 +1181,6 @@ func (s *Service) claimAndDispatchTask(
 		}
 		return err
 	}
-	s.syncIssueLabels(ctx, repo, issue.Number, tr.AddLabels, tr.RemoveLabels)
 	return nil
 }
 
@@ -1318,14 +1327,38 @@ func resolveTaskBranchName(existing *durable.Task, issue forge.Issue, contract *
 	return workflow.BuildBranchName(int(issue.Number), ct, issue.Title)
 }
 
-func estimateLaneBudget(daemonCfg config.DaemonConfig, repoCfg config.RepoConfig, riskTier string) float64 {
+func defaultLaneEstimateUSD(lane config.Lane) float64 {
+	switch lane {
+	case config.LaneIntake:
+		return 0.50
+	case config.LaneReviewer, config.LanePRReview, config.LaneCritic:
+		return 1.00
+	case config.LaneRebase:
+		return 1.50
+	case config.LaneCIFix, config.LaneRevise:
+		return 2.50
+	case config.LaneWriter:
+		return 5.00
+	default:
+		return 5.00
+	}
+}
+
+func estimateLaneBudget(daemonCfg config.DaemonConfig, repoCfg config.RepoConfig, lane config.Lane, riskTier string) float64 {
 	taskCap := pickRiskTierBudget(daemonCfg.Budgets.DefaultMaxCostUSDPerTask, riskTier)
 	repoTaskCap := pickRiskTierBudget(repoCfg.Execution.Budgets.MaxCostUSDPerTask, riskTier)
 	if repoTaskCap > 0 && (taskCap == 0 || repoTaskCap < taskCap) {
 		taskCap = repoTaskCap
 	}
+	laneEst := defaultLaneEstimateUSD(lane)
 	if taskCap <= 0 {
+		if laneEst > 0 {
+			return laneEst
+		}
 		return defaultPreflight
+	}
+	if laneEst > 0 && laneEst < taskCap {
+		return laneEst
 	}
 	return taskCap
 }

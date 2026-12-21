@@ -1,0 +1,1209 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/cache"
+	agentfake "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/fake"
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/opencode"
+	"github.com/EdenExperiments/agentic-software-factory/internal/durable"
+	"github.com/EdenExperiments/agentic-software-factory/internal/durable/archive"
+	"github.com/EdenExperiments/agentic-software-factory/internal/durable/migrations"
+	"github.com/EdenExperiments/agentic-software-factory/internal/factory"
+	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
+	forgefake "github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
+	"github.com/EdenExperiments/agentic-software-factory/internal/forge/github"
+	"github.com/EdenExperiments/agentic-software-factory/internal/ingress"
+	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
+	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
+	"github.com/EdenExperiments/agentic-software-factory/internal/ops"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
+)
+
+const (
+	defaultShutdownTimeout    = 30 * time.Second
+	defaultHTTPShutdownTO     = 10 * time.Second
+	defaultInstallationIDEnv  = "FACTORYD_GITHUB_INSTALLATION_ID"
+	defaultGitHubPATEnv       = "GITHUB_TOKEN"
+	fallbackGitHubPATEnv      = "FACTORYD_GITHUB_TOKEN"
+	defaultSandboxImageEnv    = "FACTORYD_DEFAULT_SANDBOX_IMAGE"
+	defaultActivePollInterval = 10 * time.Second
+	defaultIdlePollInterval   = 45 * time.Second
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cli := CLI{
+		RunMigrate: runMigrate,
+		RunDaemon:  runDaemon,
+	}
+	os.Exit(cli.Run(ctx, os.Args[1:]))
+}
+
+type daemonDeps struct {
+	stdout io.Writer
+	stderr io.Writer
+	getenv func(string) string
+	runner agentruntime.CommandRunner
+}
+
+func defaultDaemonDeps() daemonDeps {
+	return daemonDeps{
+		stdout: os.Stdout,
+		stderr: os.Stderr,
+		getenv: os.Getenv,
+		runner: agentruntime.ExecCommandRunner{},
+	}
+}
+
+func runMigrate(ctx context.Context, opts MigrateOptions) error {
+	return runMigrateWithDeps(ctx, opts, defaultDaemonDeps())
+}
+
+func runMigrateWithDeps(ctx context.Context, opts MigrateOptions, deps daemonDeps) error {
+	getenv, err := BuildEnvLookup(opts.EnvFile, deps.getenv)
+	if err != nil {
+		return err
+	}
+	cfg, err := loadDaemonConfigFile(opts.ConfigPath)
+	if err != nil {
+		return err
+	}
+	dsnEnv := strings.TrimSpace(cfg.Postgres.MigratorURLEnv)
+	if dsnEnv == "" {
+		return errors.New("postgres.migrator_url_env must not be empty")
+	}
+	migratorDSN := strings.TrimSpace(getenv(dsnEnv))
+	if migratorDSN == "" {
+		return fmt.Errorf("environment variable %s is required for migrate", dsnEnv)
+	}
+	return migrations.MigrateAll(ctx, migratorDSN)
+}
+
+func runDaemon(ctx context.Context, opts RunOptions) error {
+	return runDaemonWithDeps(ctx, opts, defaultDaemonDeps())
+}
+
+func runDaemonWithDeps(ctx context.Context, opts RunOptions, deps daemonDeps) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	classifier := secretclassifier.New()
+	logger, _, err := ops.NewLogger(deps.stderr, classifier, &slog.HandlerOptions{Level: slog.LevelInfo})
+	if err != nil {
+		return fmt.Errorf("init logger: %w", err)
+	}
+	getenv, err := BuildEnvLookup(opts.EnvFile, deps.getenv)
+	if err != nil {
+		return err
+	}
+	cfg, err := loadDaemonConfigFile(opts.ConfigPath)
+	if err != nil {
+		return err
+	}
+	if opts.DryRun {
+		return runDryRunDaemon(ctx, cfg, opts, deps, logger, classifier, getenv)
+	}
+	return runLiveDaemon(ctx, cfg, opts, deps, logger, classifier, getenv)
+}
+
+func loadDaemonConfigFile(cfgPath string) (config.DaemonConfig, error) {
+	trimmed := strings.TrimSpace(cfgPath)
+	if trimmed == "" {
+		return config.DaemonConfig{}, errors.New("--config is required")
+	}
+	raw, err := readHostFile(trimmed)
+	if err != nil {
+		return config.DaemonConfig{}, fmt.Errorf("read daemon config %q: %w", trimmed, err)
+	}
+	cfg, err := config.ParseDaemonConfig(raw)
+	if err != nil {
+		return config.DaemonConfig{}, fmt.Errorf("parse daemon config %q: %w", trimmed, err)
+	}
+	return cfg, nil
+}
+
+func runDryRunDaemon(
+	ctx context.Context,
+	cfg config.DaemonConfig,
+	opts RunOptions,
+	deps daemonDeps,
+	logger *slog.Logger,
+	classifier *secretclassifier.Classifier,
+	getenv func(string) string,
+) error {
+	dataDir, cleanupDir, err := resolveDryRunDataDir(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer cleanupDir()
+
+	opsState, budget, auditLog, err := initDryRunOpsStores(cfg, logger, classifier)
+	if err != nil {
+		return err
+	}
+	artifacts, err := archive.NewFSArtifactStore(filepath.Join(dataDir, "artifacts"))
+	if err != nil {
+		return fmt.Errorf("init dry-run artifact store: %w", err)
+	}
+
+	ff := initDryRunForge(cfg.EnrolledRepos)
+	ag := agentfake.NewFakeAgentAdapter(agentfake.Config{})
+	backend := factory.NewMemoryBackend(factory.MemoryBackendConfig{
+		MaxActiveContainers: cfg.Concurrency.MaxActiveContainers,
+		PerRepoMaxActive:    cfg.Concurrency.PerRepoMaxActive,
+	})
+	svc, err := factory.NewService(factory.ServiceConfig{
+		DaemonConfig: cfg,
+		Backend:      backend,
+		GitForge:     ff,
+		WorkTracker:  ff,
+		Agent:        ag,
+		Budget:       budget,
+		OpsState:     opsState,
+		Artifacts:    artifacts,
+		DryRun:       true,
+		DataDir:      dataDir,
+		Logger:       logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init dry-run factory service: %w", err)
+	}
+
+	opsSrv, err := buildOpsServer(cfg, getenv, opsState, svc, auditLog, svc, budget, logger)
+	if err != nil {
+		return err
+	}
+
+	logger.InfoContext(ctx, "factoryd starting in dry-run mode",
+		"data_dir", dataDir,
+		"ops_listen_addr", cfg.Ops.ListenAddr,
+		"enrolled_repos", len(enabledEnrolledRepos(cfg.EnrolledRepos)),
+	)
+	emitStartupJSON(deps.stdout, opts.JSON, "dry_run", cfg.Ops.ListenAddr)
+
+	return serveDryRunUntilStop(ctx, opsSrv, svc, opsState, logger)
+}
+
+func resolveDryRunDataDir(configured string) (string, func(), error) {
+	trimmed := strings.TrimSpace(configured)
+	if trimmed != "" {
+		clean := filepath.Clean(trimmed)
+		if err := os.MkdirAll(filepath.Join(clean, "artifacts"), 0o750); err != nil {
+			return "", nil, fmt.Errorf("create dry-run data_dir: %w", err)
+		}
+		return clean, func() {}, nil
+	}
+	tmp, err := os.MkdirTemp("", "factoryd-dryrun-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create temp dry-run data_dir: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmp) }
+	return tmp, cleanup, nil
+}
+
+func initDryRunOpsStores(
+	cfg config.DaemonConfig,
+	logger *slog.Logger,
+	classifier *secretclassifier.Classifier,
+) (*ops.MemoryOpsStateStore, *ops.MemoryBudgetStore, *ops.MemoryAuditLogStore, error) {
+	opsState, err := ops.NewMemoryOpsStateStore(ops.OpsStateConfig{
+		InitialState: core.DaemonStateRunning,
+		Logger:       logger,
+	})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("init dry-run ops state: %w", err)
+	}
+	budget, err := ops.NewMemoryBudgetStore(budgetConfigFromDaemon(cfg))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("init dry-run budget store: %w", err)
+	}
+	auditLog := ops.NewMemoryAuditLogStore(nil, classifier)
+	return opsState, budget, auditLog, nil
+}
+
+func initDryRunForge(enrolled []config.EnrolledRepoConfig) *forgefake.FakeForge {
+	ff := forgefake.New(forgefake.WithAutoResolveCoAuthor(true))
+	for _, repo := range enabledEnrolledRepos(enrolled) {
+		ff.SeedRepository(forge.Repository{
+			ID:            repo,
+			FullName:      repo.String(),
+			DefaultBranch: "main",
+			Visibility:    forge.VisibilityPrivate,
+			Private:       true,
+		})
+	}
+	return ff
+}
+
+func serveDryRunUntilStop(
+	ctx context.Context,
+	opsSrv *ops.Server,
+	svc *factory.Service,
+	opsState core.OpsStatePort,
+	logger *slog.Logger,
+) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	opsErrCh := make(chan error, 1)
+	go func() { opsErrCh <- opsSrv.ListenAndServe(runCtx) }()
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case err := <-opsErrCh:
+		if err != nil {
+			runErr = fmt.Errorf("ops server exited: %w", err)
+		}
+		cancel()
+	}
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+	defer drainCancel()
+
+	_ = opsState.SetState(drainCtx, core.DaemonStateDraining, "daemon shutdown")
+	if err := svc.StopAndDrain(drainCtx); err != nil {
+		logger.Warn("dry-run service drain failed", "error", err)
+	}
+	cancel()
+	if err := <-opsErrCh; err != nil && runErr == nil {
+		runErr = fmt.Errorf("ops server shutdown: %w", err)
+	}
+	logger.Info("factoryd dry-run stopped cleanly")
+	return runErr
+}
+
+type livePools struct {
+	factory *pgxpool.Pool
+	ops     *pgxpool.Pool
+	review  *pgxpool.Pool
+}
+
+func (p *livePools) close() {
+	if p == nil {
+		return
+	}
+	if p.review != nil {
+		p.review.Close()
+	}
+	if p.ops != nil {
+		p.ops.Close()
+	}
+	if p.factory != nil {
+		p.factory.Close()
+	}
+}
+
+func openLivePools(ctx context.Context, cfg config.DaemonConfig, getenv func(string) string) (*livePools, error) {
+	factoryDSN, err := requireEnvDSN("postgres.factory_url_env", cfg.Postgres.FactoryURLEnv, getenv)
+	if err != nil {
+		return nil, err
+	}
+	opsDSN, err := requireEnvDSN("postgres.ops_url_env", cfg.Postgres.OpsURLEnv, getenv)
+	if err != nil {
+		return nil, err
+	}
+
+	factoryPool, err := durable.OpenFactoryPool(ctx, factoryDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open factory pool: %w", err)
+	}
+	opsPool, err := durable.OpenOpsPool(ctx, opsDSN)
+	if err != nil {
+		factoryPool.Close()
+		return nil, fmt.Errorf("open ops pool: %w", err)
+	}
+
+	pools := &livePools{factory: factoryPool, ops: opsPool}
+	if revEnv := strings.TrimSpace(cfg.Postgres.ReviewURLEnv); revEnv != "" {
+		if revDSN := strings.TrimSpace(getenv(revEnv)); revDSN != "" {
+			revPool, revErr := durable.OpenReviewPool(ctx, revDSN)
+			if revErr != nil {
+				pools.close()
+				return nil, fmt.Errorf("open review pool: %w", revErr)
+			}
+			pools.review = revPool
+		}
+	}
+	return pools, nil
+}
+
+func requireEnvDSN(fieldName, envKey string, getenv func(string) string) (string, error) {
+	key := strings.TrimSpace(envKey)
+	if key == "" {
+		return "", fmt.Errorf("%s must not be empty", fieldName)
+	}
+	val := strings.TrimSpace(getenv(key))
+	if val == "" {
+		return "", fmt.Errorf("environment variable %s (%s) is required", key, fieldName)
+	}
+	return val, nil
+}
+
+type dataDirs struct {
+	root      string
+	artifacts string
+	clones    string
+	sessions  string
+	cache     string
+}
+
+func prepareLiveDataDirs(configured string) (dataDirs, error) {
+	root := strings.TrimSpace(configured)
+	if root == "" {
+		return dataDirs{}, errors.New("data_dir must not be empty in live mode")
+	}
+	dirs := dataDirs{
+		root:      filepath.Clean(root),
+		artifacts: filepath.Join(filepath.Clean(root), "artifacts"),
+		clones:    filepath.Join(filepath.Clean(root), "clones"),
+		sessions:  filepath.Join(filepath.Clean(root), "sessions"),
+		cache:     filepath.Join(filepath.Clean(root), "cache"),
+	}
+	for _, dir := range []string{dirs.root, dirs.artifacts, dirs.clones, dirs.sessions, dirs.cache} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return dataDirs{}, fmt.Errorf("ensure data dir %q: %w", dir, err)
+		}
+	}
+	return dirs, nil
+}
+
+func runLiveDaemon(
+	ctx context.Context,
+	cfg config.DaemonConfig,
+	opts RunOptions,
+	deps daemonDeps,
+	logger *slog.Logger,
+	classifier *secretclassifier.Classifier,
+	getenv func(string) string,
+) error {
+	dirs, err := prepareLiveDataDirs(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	pools, err := openLivePools(ctx, cfg, getenv)
+	if err != nil {
+		return err
+	}
+	defer pools.close()
+
+	bootID, err := generateBootID()
+	if err != nil {
+		return err
+	}
+	opsDeps, err := initLiveOpsDeps(ctx, cfg, pools.ops, bootID, logger, classifier)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = opsDeps.opsState.Close() }()
+
+	if _, err := opsDeps.slotLeaser.SweepStaleBootLeases(ctx, bootID); err != nil {
+		return fmt.Errorf("sweep stale boot leases: %w", err)
+	}
+	llmDeps, err := initLiveLLMDeps(ctx, cfg, opts.ConfigPath, opsDeps.budget, logger, classifier, getenv)
+	if err != nil {
+		return err
+	}
+	defer llmDeps.stopReload()
+
+	rtDeps, err := initLiveRuntimeDeps(ctx, cfg, deps.runner, dirs, llmDeps.tokenReg, getenv)
+	if err != nil {
+		return err
+	}
+	if err := llmDeps.proxy.Start(ctx); err != nil {
+		return fmt.Errorf("start llm proxy: %w", err)
+	}
+	defer shutdownProxyGracefully(llmDeps.proxy)
+
+	stack, err := initLiveFactoryStack(ctx, cfg, dirs, pools, opsDeps, llmDeps, rtDeps, getenv, logger)
+	if err != nil {
+		return err
+	}
+	servers, err := initLiveServers(cfg, getenv, opsDeps, stack, logger)
+	if err != nil {
+		_ = stack.riverHost.StopAndCancel(context.Background())
+		return err
+	}
+
+	logger.InfoContext(ctx, "factoryd live daemon started",
+		"boot_id", bootID,
+		"data_dir", dirs.root,
+		"ops_listen_addr", cfg.Ops.ListenAddr,
+		"writer_proxy_addr", llmDeps.proxy.WriterAddr(),
+		"untrusted_proxy_addr", llmDeps.proxy.UntrustedAddr(),
+		"enrolled_repos", len(enabledEnrolledRepos(cfg.EnrolledRepos)),
+		"webhook_enabled", servers.webhook != nil,
+	)
+	emitStartupJSON(deps.stdout, opts.JSON, "live", cfg.Ops.ListenAddr)
+
+	return superviseLiveServers(ctx, servers.ops, servers.poller, servers.webhook, stack.riverHost, opsDeps.opsState, logger)
+}
+
+func shutdownProxyGracefully(proxy *llmproxy.DualBridgeProxy) {
+	shutCtx, cancel := context.WithTimeout(context.Background(), defaultHTTPShutdownTO)
+	defer cancel()
+	_ = proxy.Shutdown(shutCtx)
+}
+
+type liveFactoryStack struct {
+	ghClient  *github.Client
+	riverHost *durable.RiverHost
+	svc       *factory.Service
+}
+
+func initLiveFactoryStack(
+	ctx context.Context,
+	cfg config.DaemonConfig,
+	dirs dataDirs,
+	pools *livePools,
+	opsDeps *liveOpsDeps,
+	llmDeps *liveLLMDeps,
+	rtDeps *liveRuntimeDeps,
+	getenv func(string) string,
+	logger *slog.Logger,
+) (*liveFactoryStack, error) {
+	ghClient, ghAuth, err := buildGitHubClient(cfg, getenv)
+	if err != nil {
+		return nil, err
+	}
+	artifacts, err := archive.NewFSArtifactStore(dirs.artifacts)
+	if err != nil {
+		return nil, fmt.Errorf("init artifact store: %w", err)
+	}
+	workers := river.NewWorkers()
+	gcJob, err := initAndRegisterRetentionGC(cfg, dirs, pools, rtDeps.cacheMgr, rtDeps.dockerRunner, workers)
+	if err != nil {
+		return nil, err
+	}
+	riverHost, err := durable.NewRiverHost(pools.factory, durable.RiverHostConfig{
+		Schema:       durable.SchemaFactory,
+		Concurrency:  cfg.Concurrency,
+		Workers:      workers,
+		PeriodicJobs: []*river.PeriodicJob{gcJob},
+		Logger:       logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init river host: %w", err)
+	}
+	backend, err := factory.NewPostgresBackend(factory.PostgresBackendConfig{
+		FactoryPool: pools.factory,
+		SlotLeaser:  opsDeps.slotLeaser,
+		RiverHost:   riverHost,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init postgres backend: %w", err)
+	}
+	svc, err := factory.NewService(factory.ServiceConfig{
+		DaemonConfig:      cfg,
+		Backend:           backend,
+		GitForge:          ghClient,
+		WorkTracker:       ghClient,
+		Agent:             rtDeps.ocAdapter,
+		Budget:            opsDeps.budget,
+		OpsState:          opsDeps.opsState,
+		Artifacts:         artifacts,
+		DockerRunner:      rtDeps.dockerRunner,
+		AutoFixExecutor:   rtDeps.autoFixExec,
+		TokenProvider:     ghAuth.Token,
+		LLMTokenRegistry:  llmDeps.tokenReg,
+		LLMProxyWriterURL: ensureHTTPURL(cfg.LLMProxy.WriterListenAddr, llmproxy.DefaultWriterListenAddr),
+		LLMCompletion:     llmDeps.directClient,
+		GoCacheManager:    rtDeps.cacheMgr,
+		DataDir:           dirs.root,
+		Logger:            logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init factory service: %w", err)
+	}
+	if err := svc.RegisterWorkers(workers); err != nil {
+		return nil, fmt.Errorf("register factory workers: %w", err)
+	}
+	if err := riverHost.Start(ctx); err != nil {
+		return nil, fmt.Errorf("start river host: %w", err)
+	}
+	return &liveFactoryStack{ghClient: ghClient, riverHost: riverHost, svc: svc}, nil
+}
+
+type liveServers struct {
+	poller  *ingress.Poller
+	webhook *http.Server
+	ops     *ops.Server
+}
+
+func initLiveServers(
+	cfg config.DaemonConfig,
+	getenv func(string) string,
+	opsDeps *liveOpsDeps,
+	stack *liveFactoryStack,
+	logger *slog.Logger,
+) (*liveServers, error) {
+	poller, err := buildIngressPoller(cfg, stack.ghClient, opsDeps, stack.svc, logger)
+	if err != nil {
+		return nil, err
+	}
+	webhookSrv, err := buildOptionalWebhookServer(cfg, getenv, opsDeps, stack.svc)
+	if err != nil {
+		return nil, err
+	}
+	opsSrv, err := buildOpsServer(cfg, getenv, opsDeps.opsState, stack.riverHost, opsDeps.auditLog, stack.svc, opsDeps.budget, logger)
+	if err != nil {
+		return nil, err
+	}
+	return &liveServers{poller: poller, webhook: webhookSrv, ops: opsSrv}, nil
+}
+
+type liveOpsDeps struct {
+	opsState        *ops.PostgresOpsStateStore
+	budget          *ops.PostgresBudgetStore
+	auditLog        *ops.PostgresAuditLogStore
+	etagCache       *ops.PostgresETagCacheStore
+	webhookDedup    *ops.PostgresWebhookDedupStore
+	processedEvents *ops.PostgresProcessedEventStore
+	slotLeaser      *durable.SlotLeaseManager
+}
+
+func initLiveOpsDeps(
+	ctx context.Context,
+	cfg config.DaemonConfig,
+	opsPool *pgxpool.Pool,
+	bootID string,
+	logger *slog.Logger,
+	classifier *secretclassifier.Classifier,
+) (*liveOpsDeps, error) {
+	opsState, err := ops.NewPostgresOpsStateStore(ctx, opsPool, ops.OpsStateConfig{
+		BootID: bootID,
+		Logger: logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init postgres ops state: %w", err)
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = opsState.Close()
+		}
+	}()
+
+	budget, err := ops.NewPostgresBudgetStore(opsPool, budgetConfigFromDaemon(cfg))
+	if err != nil {
+		return nil, fmt.Errorf("init postgres budget store: %w", err)
+	}
+	auditLog, err := ops.NewPostgresAuditLogStore(opsPool, classifier)
+	if err != nil {
+		return nil, fmt.Errorf("init postgres audit log: %w", err)
+	}
+	etagCache, err := ops.NewPostgresETagCacheStore(opsPool, nil)
+	if err != nil {
+		return nil, fmt.Errorf("init etag cache store: %w", err)
+	}
+	webhookDedup, err := ops.NewPostgresWebhookDedupStore(opsPool, nil)
+	if err != nil {
+		return nil, fmt.Errorf("init webhook dedup store: %w", err)
+	}
+	processedEvents, err := ops.NewPostgresProcessedEventStore(opsPool, nil)
+	if err != nil {
+		return nil, fmt.Errorf("init processed event store: %w", err)
+	}
+	slotLeaser, err := durable.NewSlotLeaseManager(opsPool, durable.SlotLeaseConfig{
+		DaemonBootID:        bootID,
+		MaxActiveContainers: cfg.Concurrency.MaxActiveContainers,
+		PerRepoMaxActive:    cfg.Concurrency.PerRepoMaxActive,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init slot lease manager: %w", err)
+	}
+	success = true
+	return &liveOpsDeps{
+		opsState:        opsState,
+		budget:          budget,
+		auditLog:        auditLog,
+		etagCache:       etagCache,
+		webhookDedup:    webhookDedup,
+		processedEvents: processedEvents,
+		slotLeaser:      slotLeaser,
+	}, nil
+}
+
+type liveLLMDeps struct {
+	tokenReg     *llmproxy.RunTokenRegistry
+	pricing      *metering.PricingTable
+	proxy        *llmproxy.DualBridgeProxy
+	directClient *llmproxy.DirectCompletionClient
+	stopReload   func()
+}
+
+func initLiveLLMDeps(
+	ctx context.Context,
+	cfg config.DaemonConfig,
+	cfgPath string,
+	budget core.BudgetPort,
+	logger *slog.Logger,
+	classifier *secretclassifier.Classifier,
+	getenv func(string) string,
+) (*liveLLMDeps, error) {
+	pricing, err := metering.NewPricingTable(cfg.Models.PricingUSDPer1M)
+	if err != nil {
+		return nil, fmt.Errorf("init pricing table: %w", err)
+	}
+	providers, err := llmproxy.ProvidersFromDaemonConfig(cfg.LLMProxy, getenv)
+	if err != nil {
+		return nil, fmt.Errorf("resolve llm providers: %w", err)
+	}
+	tokenReg := llmproxy.NewRunTokenRegistry(llmproxy.RegistryConfig{Classifier: classifier})
+	proxy, err := llmproxy.NewDualBridgeProxy(llmproxy.DualBridgeProxyConfig{
+		WriterListenAddr:    cfg.LLMProxy.WriterListenAddr,
+		UntrustedListenAddr: cfg.LLMProxy.UntrustedListenAddr,
+		AllowedEndpoints:    cfg.LLMProxy.AllowedEndpoints,
+		Providers:           providers,
+		Registry:            tokenReg,
+		Pricing:             pricing,
+		Budget:              budget,
+		LeaseTTL:            cfg.Budgets.ReservationTTL.Std(),
+		Logger:              logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init dual bridge proxy: %w", err)
+	}
+	directClient, err := llmproxy.NewDirectCompletionClient(llmproxy.DirectCompletionConfig{
+		Providers:         providers,
+		Models:            cfg.Models,
+		Pricing:           pricing,
+		Budget:            budget,
+		DefaultPool:       core.BudgetPoolFactory,
+		TaskCapUSD:        cfg.Budgets.DefaultMaxCostUSDPerTask.Medium,
+		RepoDailyCapUSD:   cfg.Budgets.DefaultRepoMaxCostUSDPerDay,
+		GlobalDailyCapUSD: cfg.Budgets.GlobalMaxCostUSDPerDay,
+		LeaseTTL:          cfg.Budgets.ReservationTTL.Std(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init direct completion client: %w", err)
+	}
+	stopReload := startPricingReloadLoop(ctx, pricing, cfg.Models.PricingFile, cfgPath, logger)
+	return &liveLLMDeps{
+		tokenReg:     tokenReg,
+		pricing:      pricing,
+		proxy:        proxy,
+		directClient: directClient,
+		stopReload:   stopReload,
+	}, nil
+}
+
+func startPricingReloadLoop(
+	ctx context.Context,
+	pricing *metering.PricingTable,
+	pricingFile string,
+	cfgPath string,
+	logger *slog.Logger,
+) func() {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGHUP)
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sigCh:
+				reloadPricing(pricing, pricingFile, cfgPath, logger)
+			}
+		}
+	}()
+	return func() {
+		signal.Stop(sigCh)
+		<-doneCh
+	}
+}
+
+func reloadPricing(pricing *metering.PricingTable, pricingFile, cfgPath string, logger *slog.Logger) {
+	if trimmed := strings.TrimSpace(pricingFile); trimmed != "" {
+		clean := filepath.Clean(trimmed)
+		if err := pricing.ReloadFromFile(filepath.Dir(clean), filepath.Base(clean)); err != nil {
+			logger.Warn("pricing reload from file failed; retaining previous table", "pricing_file", clean, "error", err)
+			return
+		}
+		logger.Info("pricing table reloaded from file", "pricing_file", clean, "models", len(pricing.Models()))
+		return
+	}
+	newCfg, err := loadDaemonConfigFile(cfgPath)
+	if err != nil {
+		logger.Warn("pricing reload from daemon config failed; retaining previous table", "error", err)
+		return
+	}
+	if err := pricing.Reload(newCfg.Models.PricingUSDPer1M); err != nil {
+		logger.Warn("pricing reload validation failed; retaining previous table", "error", err)
+		return
+	}
+	logger.Info("pricing table reloaded from daemon config", "models", len(pricing.Models()))
+}
+
+type liveRuntimeDeps struct {
+	dockerRunner *agentruntime.DockerRunner
+	cacheMgr     *cache.GoCacheManager
+	autoFixExec  agentruntime.ScratchCommandExecutor
+	ocAdapter    *opencode.OpenCodeAdapter
+}
+
+func initLiveRuntimeDeps(
+	ctx context.Context,
+	cfg config.DaemonConfig,
+	cmdRunner agentruntime.CommandRunner,
+	dirs dataDirs,
+	tokenReg *llmproxy.RunTokenRegistry,
+	getenv func(string) string,
+) (*liveRuntimeDeps, error) {
+	bridgeCfg, err := agentruntime.BridgeConfigFromLLMProxy(cfg.LLMProxy)
+	if err != nil {
+		return nil, fmt.Errorf("build bridge config: %w", err)
+	}
+	reconciler, err := agentruntime.NewBridgeReconciler(cmdRunner, bridgeCfg)
+	if err != nil {
+		return nil, fmt.Errorf("init bridge reconciler: %w", err)
+	}
+	if _, err := reconciler.Reconcile(ctx); err != nil {
+		return nil, fmt.Errorf("reconcile dual --internal bridges: %w", err)
+	}
+
+	dockerRunner, err := agentruntime.NewDockerRunner(cmdRunner, agentruntime.DockerRunnerConfig{
+		Bridges:                     bridgeCfg,
+		WriterLLMProxyURL:           ensureHTTPURL(cfg.LLMProxy.WriterListenAddr, llmproxy.DefaultWriterListenAddr),
+		UntrustedLLMProxyURL:        ensureHTTPURL(cfg.LLMProxy.UntrustedListenAddr, llmproxy.DefaultUntrustedListenAddr),
+		WriterRuntime:               cfg.Sandbox.WriterRuntime,
+		PathARuntime:                cfg.Sandbox.PathARuntime,
+		RequireIsolatedPathARuntime: cfg.GitHub.AllowPublicRepos,
+		AllowedImagePrefixes:        cfg.Sandbox.AllowedImagePrefixes,
+		TempRootDir:                 dirs.root,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init docker runner: %w", err)
+	}
+	cacheMgr, err := cache.NewGoCacheManager(cache.ManagerConfig{RootDir: dirs.cache})
+	if err != nil {
+		return nil, fmt.Errorf("init go cache manager: %w", err)
+	}
+
+	defaultImage := strings.TrimSpace(getenv(defaultSandboxImageEnv))
+	var autoFixExec agentruntime.ScratchCommandExecutor
+	if defaultImage != "" {
+		af, afErr := agentruntime.NewDockerScratchExecutor(dockerRunner, agentruntime.DockerScratchExecutorConfig{
+			Image:   defaultImage,
+			Runtime: cfg.Sandbox.WriterRuntime,
+		})
+		if afErr != nil {
+			return nil, fmt.Errorf("init docker scratch executor: %w", afErr)
+		}
+		autoFixExec = af
+	}
+
+	ocAdapter, err := opencode.NewAdapter(opencode.AdapterConfig{
+		Launcher:     dockerRunner,
+		UsageReader:  &registryUsageReader{registry: tokenReg},
+		DefaultImage: defaultImage,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init opencode adapter: %w", err)
+	}
+	return &liveRuntimeDeps{
+		dockerRunner: dockerRunner,
+		cacheMgr:     cacheMgr,
+		autoFixExec:  autoFixExec,
+		ocAdapter:    ocAdapter,
+	}, nil
+}
+
+func initAndRegisterRetentionGC(
+	cfg config.DaemonConfig,
+	dirs dataDirs,
+	pools *livePools,
+	cacheMgr *cache.GoCacheManager,
+	dockerRunner *agentruntime.DockerRunner,
+	workers *river.Workers,
+) (*river.PeriodicJob, error) {
+	retentionGC, err := archive.NewRetentionGC(archive.RetentionGCConfig{
+		Retention:         cfg.Retention,
+		ContainersTTL:     archive.DefaultContainersTTL,
+		ArtifactsDir:      dirs.artifacts,
+		ClonesDir:         dirs.clones,
+		SessionsDir:       dirs.sessions,
+		FactoryPool:       pools.factory,
+		ReviewPool:        pools.review,
+		OpsPool:           pools.ops,
+		CacheVolumePruner: cacheMgr,
+		ContainerPruner:   &dockerContainerPruner{runner: dockerRunner},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init retention gc: %w", err)
+	}
+	gcJob, err := archive.RegisterRetentionGC(workers, retentionGC, archive.PeriodicGCConfig{
+		Interval: archive.DefaultGCInterval,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("register retention gc: %w", err)
+	}
+	return gcJob, nil
+}
+
+func buildGitHubClient(cfg config.DaemonConfig, getenv func(string) string) (*github.Client, github.TokenProvider, error) {
+	auth, err := buildGitHubAuth(cfg.GitHub, getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	client, err := github.NewClient(github.ClientConfig{Auth: auth})
+	if err != nil {
+		return nil, nil, fmt.Errorf("init github client: %w", err)
+	}
+	return client, auth, nil
+}
+
+func buildGitHubAuth(ghCfg config.GitHubConfig, getenv func(string) string) (github.TokenProvider, error) {
+	mode := strings.ToLower(strings.TrimSpace(ghCfg.AuthMode))
+	switch mode {
+	case string(github.AuthModeApp):
+		rawKey, err := readHostFile(ghCfg.PrivateKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("read github app private key %q: %w", ghCfg.PrivateKeyPath, err)
+		}
+		privKey, err := github.ParseRSAPrivateKeyPEM(rawKey)
+		if err != nil {
+			return nil, fmt.Errorf("parse github app private key: %w", err)
+		}
+		instRaw := strings.TrimSpace(getenv(defaultInstallationIDEnv))
+		instID, err := strconv.ParseInt(instRaw, 10, 64)
+		if err != nil || instID <= 0 {
+			return nil, fmt.Errorf("%s must be a positive integer when github.auth_mode=app", defaultInstallationIDEnv)
+		}
+		return github.NewAppAuthProvider(github.AppAuthConfig{
+			AppID:          ghCfg.AppID,
+			InstallationID: instID,
+			PrivateKey:     privKey,
+			Clock:          wallClock{},
+		})
+	case string(github.AuthModePAT):
+		pat := strings.TrimSpace(getenv(defaultGitHubPATEnv))
+		if pat == "" {
+			pat = strings.TrimSpace(getenv(fallbackGitHubPATEnv))
+		}
+		return github.NewPATAuthProvider(github.PATConfig{
+			PersonalAccessToken: pat,
+			AllowPAT:            true,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported github.auth_mode %q", ghCfg.AuthMode)
+	}
+}
+
+func buildIngressPoller(
+	cfg config.DaemonConfig,
+	ghClient *github.Client,
+	opsDeps *liveOpsDeps,
+	svc *factory.Service,
+	logger *slog.Logger,
+) (*ingress.Poller, error) {
+	activeInterval, idleInterval := resolvePollIntervals(cfg.EnrolledRepos)
+	return ingress.NewPoller(ingress.PollerConfig{
+		Repos:              enabledEnrolledRepos(cfg.EnrolledRepos),
+		Client:             ghClient,
+		ETagCache:          opsDeps.etagCache,
+		ProcessedEvents:    opsDeps.processedEvents,
+		Sink:               svc,
+		Wakeup:             svc,
+		Tracker:            svc,
+		ActivePollInterval: activeInterval,
+		IdlePollInterval:   idleInterval,
+		OnPollError: func(repo forge.RepoID, err error) {
+			logger.Warn("ingress poll error", "repo", repo.String(), "error", err)
+		},
+	})
+}
+
+func buildOptionalWebhookServer(
+	cfg config.DaemonConfig,
+	getenv func(string) string,
+	opsDeps *liveOpsDeps,
+	svc *factory.Service,
+) (*http.Server, error) {
+	if !cfg.GitHub.Webhook.Enabled {
+		return nil, nil
+	}
+	webhookKeyEnv := strings.TrimSpace(cfg.GitHub.Webhook.SecretEnv)
+	if len(webhookKeyEnv) <= 0 {
+		return nil, errors.New("github.webhook.secret_env must not be empty when webhook is enabled")
+	}
+	webhookKey := strings.TrimSpace(getenv(webhookKeyEnv))
+	if len(webhookKey) <= 0 {
+		return nil, fmt.Errorf("environment variable %s is required when github.webhook.enabled=true", webhookKeyEnv)
+	}
+	handler, err := ingress.NewWebhookHandler(ingress.WebhookHandlerConfig{
+		Secret:          webhookKey,
+		Dedup:           opsDeps.webhookDedup,
+		ProcessedEvents: opsDeps.processedEvents,
+		Sink:            svc,
+		Wakeup:          svc,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init webhook handler: %w", err)
+	}
+	return ingress.NewWebhookServer(cfg.GitHub.Webhook.ListenAddr, handler), nil
+}
+
+func buildOpsServer(
+	cfg config.DaemonConfig,
+	getenv func(string) string,
+	opsState core.OpsStatePort,
+	drainer ops.Drainer,
+	auditLog ops.AuditLogStore,
+	factoryMetrics core.FactoryMetricsReader,
+	budgetMetrics ops.BudgetMetricsReader,
+	logger *slog.Logger,
+) (*ops.Server, error) {
+	var bearer string
+	if envKey := strings.TrimSpace(cfg.Ops.BearerTokenEnv); envKey != "" {
+		bearer = strings.TrimSpace(getenv(envKey))
+	}
+	srv, err := ops.NewServer(ops.ServerConfig{
+		ListenAddr:     cfg.Ops.ListenAddr,
+		BearerToken:    bearer,
+		OpsState:       opsState,
+		Drainer:        drainer,
+		AuditLog:       auditLog,
+		FactoryMetrics: factoryMetrics,
+		BudgetMetrics:  budgetMetrics,
+		Logger:         logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init ops server: %w", err)
+	}
+	return srv, nil
+}
+
+func superviseLiveServers(
+	ctx context.Context,
+	opsSrv *ops.Server,
+	poller *ingress.Poller,
+	webhookSrv *http.Server,
+	riverHost *durable.RiverHost,
+	opsState core.OpsStatePort,
+	logger *slog.Logger,
+) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 3)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := opsSrv.ListenAndServe(runCtx); err != nil {
+			errCh <- fmt.Errorf("ops server: %w", err)
+		}
+	}()
+
+	pollCtx, cancelPoller := context.WithCancel(runCtx)
+	var pollWG sync.WaitGroup
+	pollWG.Add(1)
+	go func() {
+		defer pollWG.Done()
+		if err := poller.Run(pollCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errCh <- fmt.Errorf("ingress poller: %w", err)
+		}
+	}()
+
+	if webhookSrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := webhookSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("webhook server: %w", err)
+			}
+		}()
+	}
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		runErr = err
+	}
+
+	logger.Info("factoryd shutting down gracefully")
+	cancelPoller()
+	pollWG.Wait()
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+	defer drainCancel()
+
+	_ = opsState.SetState(drainCtx, core.DaemonStateDraining, "daemon shutdown")
+	if webhookSrv != nil {
+		shutCtx, shutCancel := context.WithTimeout(drainCtx, defaultHTTPShutdownTO)
+		_ = webhookSrv.Shutdown(shutCtx)
+		shutCancel()
+	}
+	if err := riverHost.StopAndDrain(drainCtx); err != nil {
+		logger.Warn("river host drain error", "error", err)
+		if runErr == nil {
+			runErr = err
+		}
+	}
+	cancel()
+	wg.Wait()
+	logger.Info("factoryd stopped cleanly")
+	return runErr
+}
+
+func budgetConfigFromDaemon(cfg config.DaemonConfig) ops.BudgetConfig {
+	return ops.BudgetConfig{
+		DefaultTTL:               cfg.Budgets.ReservationTTL.Std(),
+		DefaultTaskCapUSD:        cfg.Budgets.DefaultMaxCostUSDPerTask.Medium,
+		DefaultRepoDailyCapUSD:   cfg.Budgets.DefaultRepoMaxCostUSDPerDay,
+		DefaultGlobalDailyCapUSD: cfg.Budgets.GlobalMaxCostUSDPerDay,
+	}
+}
+
+func enabledEnrolledRepos(enrolled []config.EnrolledRepoConfig) []forge.RepoID {
+	out := make([]forge.RepoID, 0, len(enrolled))
+	for _, r := range enrolled {
+		if !r.Enabled {
+			continue
+		}
+		out = append(out, forge.RepoID{
+			Owner: strings.TrimSpace(r.Owner),
+			Name:  strings.TrimSpace(r.Name),
+		})
+	}
+	return out
+}
+
+func resolvePollIntervals(enrolled []config.EnrolledRepoConfig) (active, idle time.Duration) {
+	for _, r := range enrolled {
+		if !r.Enabled {
+			continue
+		}
+		if a := r.ActivePollInterval.Std(); a > 0 && (active == 0 || a < active) {
+			active = a
+		}
+		if i := r.IdlePollInterval.Std(); i > 0 && (idle == 0 || i < idle) {
+			idle = i
+		}
+	}
+	if active <= 0 {
+		active = defaultActivePollInterval
+	}
+	if idle <= 0 {
+		idle = defaultIdlePollInterval
+	}
+	return active, idle
+}
+
+func ensureHTTPURL(addr, fallback string) string {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		trimmed = fallback
+	}
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		return trimmed
+	}
+	return "http://" + trimmed
+}
+
+func emitStartupJSON(w io.Writer, enabled bool, mode, opsListenAddr string) {
+	if !enabled || w == nil {
+		return
+	}
+	_ = writeIndentedJSON(w, map[string]any{
+		"ok":              true,
+		"command":         "run",
+		"mode":            mode,
+		"ops_listen_addr": opsListenAddr,
+	})
+}
+
+func generateBootID() (string, error) {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate daemon boot_id: %w", err)
+	}
+	return "boot-" + hex.EncodeToString(buf), nil
+}
+
+type wallClock struct{}
+
+func (wallClock) Now() time.Time { return time.Now().UTC() }
+
+type registryUsageReader struct {
+	registry *llmproxy.RunTokenRegistry
+}
+
+func (r *registryUsageReader) GetRunUsage(_ context.Context, runID string) (agentruntime.UsageReport, bool, error) {
+	if r == nil || r.registry == nil {
+		return agentruntime.UsageReport{}, false, nil
+	}
+	meta, ok := r.registry.Get(runID)
+	if !ok {
+		return agentruntime.UsageReport{}, false, nil
+	}
+	return agentruntime.UsageReport{
+		RunID:         meta.RunID,
+		Provider:      string(meta.Provider),
+		Usage:         meta.TotalUsage,
+		TotalTokens:   meta.TotalTokens(),
+		Authoritative: true,
+		Source:        "llm_proxy",
+	}, true, nil
+}
+
+type dockerContainerPruner struct {
+	runner *agentruntime.DockerRunner
+}
+
+func (p *dockerContainerPruner) PruneExpiredContainers(ctx context.Context, cutoff time.Time) (int, error) {
+	if p == nil || p.runner == nil {
+		return 0, nil
+	}
+	containers, err := p.runner.ListManagedContainers(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var pruned int
+	var errs []error
+	for _, c := range containers {
+		if isContainerActive(c.State) || c.CreatedAt.IsZero() || !c.CreatedAt.Before(cutoff) {
+			continue
+		}
+		if rmErr := p.runner.StopAndRemove(ctx, c.ContainerID); rmErr != nil {
+			errs = append(errs, fmt.Errorf("prune container %s: %w", c.ContainerID, rmErr))
+			continue
+		}
+		pruned++
+	}
+	return pruned, errors.Join(errs...)
+}
+
+func isContainerActive(state string) bool {
+	s := strings.ToLower(strings.TrimSpace(state))
+	return s == "running" || s == "restarting" || s == "paused"
+}

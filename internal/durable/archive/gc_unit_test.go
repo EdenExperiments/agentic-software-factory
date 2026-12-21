@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,28 @@ func (s *stubCachePruner) PruneUnusedVolumes(_ context.Context, olderThan time.D
 	return s.pruned, s.err
 }
 
+type stubContainerPruner struct {
+	mu        sync.Mutex
+	calls     int
+	pruned    int
+	err       error
+	gotCutoff time.Time
+}
+
+func (s *stubContainerPruner) PruneExpiredContainers(_ context.Context, cutoff time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	s.gotCutoff = cutoff
+	return s.pruned, s.err
+}
+
+func (s *stubContainerPruner) snapshot() (int, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls, s.gotCutoff
+}
+
 func TestRetentionGCValidation(t *testing.T) {
 	t.Parallel()
 
@@ -49,6 +72,9 @@ func TestRetentionGCValidation(t *testing.T) {
 		if _, err := archive.NewRetentionGC(archive.RetentionGCConfig{Retention: r}); err == nil {
 			t.Fatalf("expected error for negative TTL %+v", r)
 		}
+	}
+	if _, err := archive.NewRetentionGC(archive.RetentionGCConfig{ContainersTTL: -time.Second}); err == nil {
+		t.Fatal("expected error for negative ContainersTTL")
 	}
 
 	if _, err := archive.NewRetentionGC(archive.RetentionGCConfig{
@@ -82,6 +108,7 @@ func TestRetentionGCArtifactsAndClonesAndCache(t *testing.T) {
 	outsideSentinel := seedGCArtifactsAndClones(t, baseDir, artifactsDir, clonesDir, now)
 
 	cacheStub := &stubCachePruner{pruned: 3}
+	containerStub := &stubContainerPruner{pruned: 2}
 	gc, err := archive.NewRetentionGC(archive.RetentionGCConfig{
 		Retention: config.RetentionConfig{
 			ArtifactsTTL:          config.Duration(720 * time.Hour),
@@ -91,6 +118,8 @@ func TestRetentionGCArtifactsAndClonesAndCache(t *testing.T) {
 		ArtifactsDir:      artifactsDir,
 		ClonesDir:         clonesDir,
 		CacheVolumePruner: cacheStub,
+		ContainerPruner:   containerStub,
+		ContainersTTL:     archive.DefaultContainersTTL,
 		Now:               func() time.Time { return now },
 	})
 	if err != nil {
@@ -110,6 +139,11 @@ func TestRetentionGCArtifactsAndClonesAndCache(t *testing.T) {
 	if report.CacheVolumesPruned != 3 || cacheStub.gotTTL != 168*time.Hour {
 		t.Fatalf("CacheVolumesPruned = %d (ttl=%v), want 3 (168h)", report.CacheVolumesPruned, cacheStub.gotTTL)
 	}
+	calls, cutoff := containerStub.snapshot()
+	wantCutoff := now.Add(-archive.DefaultContainersTTL)
+	if report.ContainersPruned != 2 || calls != 1 || !cutoff.Equal(wantCutoff) {
+		t.Fatalf("ContainersPruned = %d (calls=%d, cutoff=%v), want 2 (calls=1, cutoff=%v)", report.ContainersPruned, calls, cutoff, wantCutoff)
+	}
 
 	assertDirExists(t, filepath.Join(artifactsDir, "org/repo/run-expired"), false)
 	assertDirExists(t, filepath.Join(artifactsDir, "org/repo/run-fresh"), true)
@@ -121,6 +155,102 @@ func TestRetentionGCArtifactsAndClonesAndCache(t *testing.T) {
 	assertDirExists(t, filepath.Join(clonesDir, "ws-fresh"), true)
 	assertDirExists(t, filepath.Join(clonesDir, "org"), false)
 	assertDirExists(t, outsideSentinel, true)
+}
+
+func TestRetentionGCContainers_DisabledWithoutPrunerOrTTL(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	noPruner, err := archive.NewRetentionGC(archive.RetentionGCConfig{
+		ContainersTTL: 12 * time.Hour,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewRetentionGC: %v", err)
+	}
+	if n, err := noPruner.PruneContainers(context.Background()); err != nil || n != 0 {
+		t.Fatalf("noPruner.PruneContainers = (%d, %v), want (0, nil)", n, err)
+	}
+
+	stub := &stubContainerPruner{pruned: 5}
+	noTTL, err := archive.NewRetentionGC(archive.RetentionGCConfig{
+		ContainerPruner: stub,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewRetentionGC: %v", err)
+	}
+	if n, err := noTTL.PruneContainers(context.Background()); err != nil || n != 0 {
+		t.Fatalf("noTTL.PruneContainers = (%d, %v), want (0, nil)", n, err)
+	}
+	if calls, _ := stub.snapshot(); calls != 0 {
+		t.Fatalf("expected ContainerPruner not to be called when ContainersTTL is 0, got %d calls", calls)
+	}
+}
+
+func TestRetentionGCContainers_RespectsCancelledContext(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	stub := &stubContainerPruner{pruned: 1}
+	gc, err := archive.NewRetentionGC(archive.RetentionGCConfig{
+		ContainerPruner: stub,
+		ContainersTTL:   6 * time.Hour,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewRetentionGC: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := gc.PruneContainers(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if calls, _ := stub.snapshot(); calls != 0 {
+		t.Fatalf("expected 0 calls on cancelled context, got %d", calls)
+	}
+}
+
+func TestRetentionGCContainers_JoinsErrorAndRunsViaWorker(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	wantErr := errors.New("docker unavailable")
+	cacheStub := &stubCachePruner{pruned: 4}
+	containerStub := &stubContainerPruner{pruned: 1, err: wantErr}
+	gc, err := archive.NewRetentionGC(archive.RetentionGCConfig{
+		Retention:         config.RetentionConfig{UnusedCacheVolumesTTL: config.Duration(24 * time.Hour)},
+		CacheVolumePruner: cacheStub,
+		ContainerPruner:   containerStub,
+		ContainersTTL:     6 * time.Hour,
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewRetentionGC: %v", err)
+	}
+	report, err := gc.Run(context.Background())
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected joined error %v, got %v", wantErr, err)
+	}
+	if report.CacheVolumesPruned != 4 {
+		t.Fatalf("CacheVolumesPruned = %d, want 4", report.CacheVolumesPruned)
+	}
+	if report.ContainersPruned != 1 {
+		t.Fatalf("ContainersPruned = %d, want 1", report.ContainersPruned)
+	}
+
+	worker, err := archive.NewRetentionGCWorker(gc)
+	if err != nil {
+		t.Fatalf("NewRetentionGCWorker: %v", err)
+	}
+	if err := worker.Work(context.Background(), nil); !errors.Is(err, wantErr) {
+		t.Fatalf("worker.Work error = %v, want %v", err, wantErr)
+	}
+	calls, cutoff := containerStub.snapshot()
+	wantCutoff := now.Add(-6 * time.Hour)
+	if calls != 2 || !cutoff.Equal(wantCutoff) {
+		t.Fatalf("container calls=%d cutoff=%v, want calls=2 cutoff=%v", calls, cutoff, wantCutoff)
+	}
 }
 
 func seedGCArtifactsAndClones(t *testing.T, baseDir, artifactsDir, clonesDir string, now time.Time) string {

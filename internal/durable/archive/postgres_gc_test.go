@@ -415,16 +415,24 @@ func TestPostgresRiverJobPrunerAndPeriodicWorker(t *testing.T) {
 	cachePruner, releaseActiveCache := seedPeriodicDiskState(ctx, t, factoryPool, baseDir, baseNow)
 	defer releaseActiveCache()
 
-	gc := mustPeriodicRetentionGC(t, baseDir, factoryPool, reviewPool, cachePruner, baseNow)
+	containerPruner := &stubContainerPruner{pruned: 2}
+	gc := mustPeriodicRetentionGC(t, baseDir, factoryPool, reviewPool, cachePruner, containerPruner, baseNow)
 	host := startPeriodicGCHost(ctx, t, factoryPool, gc)
 
 	waitCondition(t, 10*time.Second, func() bool {
-		return !riverJobExists(ctx, factoryPool, durable.SchemaFactory, jobs.fCompletedOld) &&
+		calls, _ := containerPruner.snapshot()
+		return calls > 0 &&
+			!riverJobExists(ctx, factoryPool, durable.SchemaFactory, jobs.fCompletedOld) &&
 			!riverJobExists(ctx, reviewPool, durable.SchemaReview, jobs.rCompletedOld)
 	})
 
 	assertSeededRiverJobsAfterGC(ctx, t, factoryPool, reviewPool, jobs)
 	assertPeriodicDiskAfterGC(t, baseDir)
+	calls, cutoff := containerPruner.snapshot()
+	wantCutoff := baseNow.Add(-archive.DefaultContainersTTL)
+	if calls < 1 || !cutoff.Equal(wantCutoff) {
+		t.Fatalf("containerPruner calls=%d cutoff=%v, want >=1 and %v", calls, cutoff, wantCutoff)
+	}
 
 	if _, err := gc.RegisterOnHost(host, archive.PeriodicGCConfig{
 		Interval:   2 * time.Hour,
@@ -513,6 +521,7 @@ func mustPeriodicRetentionGC(
 	baseDir string,
 	factoryPool, reviewPool *pgxpool.Pool,
 	cachePruner *archive.FSCacheVolumePruner,
+	containerPruner archive.ContainerPruner,
 	baseNow time.Time,
 ) *archive.RetentionGC {
 	t.Helper()
@@ -530,6 +539,8 @@ func mustPeriodicRetentionGC(
 		FactoryPool:       factoryPool,
 		ReviewPool:        reviewPool,
 		CacheVolumePruner: cachePruner,
+		ContainerPruner:   containerPruner,
+		ContainersTTL:     archive.DefaultContainersTTL,
 		Now:               func() time.Time { return baseNow },
 	})
 	if err != nil {

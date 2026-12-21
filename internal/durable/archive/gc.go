@@ -24,14 +24,26 @@ const (
 	RetentionGCJobKind = "durable_retention_gc"
 	// DefaultGCInterval is the default periodic sweep interval for RetentionGC.
 	DefaultGCInterval = time.Hour
+	// DefaultContainersTTL is the default max age for pruning expired managed containers
+	// when a ContainerPruner is configured with an explicit TTL.
+	DefaultContainersTTL = 24 * time.Hour
 	// DefaultGCQueue is the canonical internal/durable River queue used by GC sweeps.
 	DefaultGCQueue = durable.QueueIntake
 	// DefaultPeriodicGCJobID is the unique River periodic job identifier for RetentionGC.
 	DefaultPeriodicGCJobID = "durable_retention_gc"
 )
 
-// RetentionGCConfig configures disk and database TTL pruning across artifacts,
-// clones, sessions, River jobs, and build/package cache volumes.
+// ContainerPruner deletes expired managed containers created before cutoff.
+// It defines a narrow local contract so internal/durable/archive never imports
+// sibling Tier-1 packages such as internal/agentruntime.
+// Implementations should restrict pruning to factory-managed non-running
+// containers (or otherwise protect active runs) created before cutoff.
+type ContainerPruner interface {
+	PruneExpiredContainers(ctx context.Context, cutoff time.Time) (int, error)
+}
+
+// RetentionGCConfig configures disk, container, and database TTL pruning across
+// artifacts, clones, sessions, containers, River jobs, and build/package cache volumes.
 type RetentionGCConfig struct {
 	Retention         config.RetentionConfig
 	ArtifactsDir      string
@@ -40,6 +52,10 @@ type RetentionGCConfig struct {
 	SessionChecker    ActiveSessionChecker
 	RiverPruners      []RiverJobPruner
 	CacheVolumePruner CacheVolumePruner
+	ContainerPruner   ContainerPruner
+	// ContainersTTL sets the max age for managed containers pruned by ContainerPruner.
+	// When <= 0, PruneContainers is a no-op (matching the other RetentionGC TTL fields).
+	ContainersTTL time.Duration
 
 	// Optional convenience pools used to construct default PostgresSessionChecker
 	// and PostgresRiverJobPruner instances when explicit interfaces are omitted.
@@ -57,10 +73,11 @@ type GCReport struct {
 	SessionsPruned     int
 	RiverJobsPruned    int64
 	CacheVolumesPruned int
+	ContainersPruned   int
 }
 
 // RetentionGC enforces retention TTL policies for local filesystem directories,
-// Postgres River jobs, and coordinated cache volumes.
+// managed containers, Postgres River jobs, and coordinated cache volumes.
 type RetentionGC struct {
 	retention         config.RetentionConfig
 	artifactsDir      string
@@ -69,6 +86,8 @@ type RetentionGC struct {
 	sessionChecker    ActiveSessionChecker
 	riverPruners      []RiverJobPruner
 	cacheVolumePruner CacheVolumePruner
+	containerPruner   ContainerPruner
+	containersTTL     time.Duration
 	now               func() time.Time
 }
 
@@ -76,6 +95,9 @@ type RetentionGC struct {
 func NewRetentionGC(cfg RetentionGCConfig) (*RetentionGC, error) {
 	if err := validateRetentionTTLs(cfg.Retention); err != nil {
 		return nil, err
+	}
+	if cfg.ContainersTTL < 0 {
+		return nil, errors.New("retention.containers_ttl must not be negative")
 	}
 
 	sessionChecker, err := resolveSessionChecker(cfg)
@@ -100,6 +122,8 @@ func NewRetentionGC(cfg RetentionGCConfig) (*RetentionGC, error) {
 		sessionChecker:    sessionChecker,
 		riverPruners:      riverPruners,
 		cacheVolumePruner: cfg.CacheVolumePruner,
+		containerPruner:   cfg.ContainerPruner,
+		containersTTL:     cfg.ContainersTTL,
 		now:               nowFn,
 	}, nil
 }
@@ -204,6 +228,9 @@ func (g *RetentionGC) Run(ctx context.Context) (GCReport, error) {
 	errs = appendNonNil(errs, err)
 
 	report.CacheVolumesPruned, err = g.PruneCacheVolumes(ctx)
+	errs = appendNonNil(errs, err)
+
+	report.ContainersPruned, err = g.PruneContainers(ctx)
 	errs = appendNonNil(errs, err)
 
 	return report, errors.Join(errs...)
@@ -495,6 +522,19 @@ func (g *RetentionGC) PruneCacheVolumes(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return g.cacheVolumePruner.PruneUnusedVolumes(ctx, ttl)
+}
+
+// PruneContainers delegates expired managed container pruning to the configured
+// ContainerPruner using cutoff = now - ContainersTTL.
+func (g *RetentionGC) PruneContainers(ctx context.Context) (int, error) {
+	if g.containerPruner == nil || g.containersTTL <= 0 {
+		return 0, nil
+	}
+	if err := contextErr(ctx); err != nil {
+		return 0, err
+	}
+	cutoff := g.now().Add(-g.containersTTL)
+	return g.containerPruner.PruneExpiredContainers(ctx, cutoff)
 }
 
 // RetentionGCJobArgs identifies the River periodic garbage-collection job.

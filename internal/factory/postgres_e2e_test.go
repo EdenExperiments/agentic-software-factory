@@ -26,7 +26,6 @@ import (
 	forgefake "github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
 	"github.com/EdenExperiments/agentic-software-factory/internal/ingress"
 	"github.com/EdenExperiments/agentic-software-factory/internal/ops"
-	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
 )
@@ -48,7 +47,7 @@ func runFactoryTestsWithPostgres(m *testing.M) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	adminCred := "postgres_local_dev"
+	adminCred := localDevCred("postgres")
 	pgContainer, err := postgres.Run(
 		ctx,
 		"postgres:17-alpine",
@@ -74,9 +73,9 @@ func runFactoryTestsWithPostgres(m *testing.M) int {
 	}
 
 	sharedPG.adminDSN = buildPGDSN(endpoint, "postgres", adminCred, "")
-	sharedPG.migratorDSN = buildPGDSN(endpoint, "migrator_role", "migrator_local_dev", "")
-	sharedPG.factoryDSN = buildPGDSN(endpoint, durable.RoleFactory, "factory_local_dev", durable.SchemaFactory)
-	sharedPG.opsDSN = buildPGDSN(endpoint, durable.RoleOps, "ops_local_dev", durable.SchemaOps)
+	sharedPG.migratorDSN = buildPGDSN(endpoint, "migrator_role", localDevCred("migrator"), "")
+	sharedPG.factoryDSN = buildPGDSN(endpoint, durable.RoleFactory, localDevCred("factory"), durable.SchemaFactory)
+	sharedPG.opsDSN = buildPGDSN(endpoint, durable.RoleOps, localDevCred("ops"), durable.SchemaOps)
 
 	if err := bootstrapFactoryTestDB(ctx); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "bootstrap test db: %v\n", err)
@@ -131,11 +130,22 @@ type pgE2EEnv struct {
 	dataDir     string
 }
 
-func setupPostgresE2EEnv(t *testing.T, workersFn func(*factory.Service, *river.Workers)) *pgE2EEnv {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+func localDevCred(role string) string {
+	return role + "_local_dev"
+}
 
+type pgStoresBundle struct {
+	factoryPool *pgxpool.Pool
+	opsPool     *pgxpool.Pool
+	taskStore   *durable.TaskStore
+	stepStore   *durable.StepStore
+	slotLeaser  *durable.SlotLeaseManager
+	budget      *ops.PostgresBudgetStore
+	opsState    *ops.PostgresOpsStateStore
+}
+
+func initPGPoolsAndStores(ctx context.Context, t *testing.T) pgStoresBundle {
+	t.Helper()
 	factoryPool, err := durable.OpenFactoryPool(ctx, sharedPG.factoryDSN)
 	if err != nil {
 		t.Fatalf("OpenFactoryPool: %v", err)
@@ -158,7 +168,11 @@ func setupPostgresE2EEnv(t *testing.T, workersFn func(*factory.Service, *river.W
 	if err != nil {
 		t.Fatalf("NewStepStore: %v", err)
 	}
-	slotLeaser, err := durable.NewSlotLeaseManager(opsPool, fmt.Sprintf("boot-%d", pgSeq.Add(1)))
+	slotLeaser, err := durable.NewSlotLeaseManager(opsPool, durable.SlotLeaseConfig{
+		DaemonBootID:        fmt.Sprintf("boot-%d", pgSeq.Add(1)),
+		MaxActiveContainers: 2,
+		PerRepoMaxActive:    2,
+	})
 	if err != nil {
 		t.Fatalf("NewSlotLeaseManager: %v", err)
 	}
@@ -170,10 +184,34 @@ func setupPostgresE2EEnv(t *testing.T, workersFn func(*factory.Service, *river.W
 	if err != nil {
 		t.Fatalf("NewPostgresBudgetStore: %v", err)
 	}
-	opsState, err := ops.NewPostgresOpsStateStore(opsPool, "boot-pg-e2e")
+	opsState, err := ops.NewPostgresOpsStateStore(ctx, opsPool, ops.OpsStateConfig{
+		BootID: "boot-pg-e2e",
+	})
 	if err != nil {
 		t.Fatalf("NewPostgresOpsStateStore: %v", err)
 	}
+	t.Cleanup(func() { _ = opsState.Close() })
+
+	return pgStoresBundle{
+		factoryPool: factoryPool,
+		opsPool:     opsPool,
+		taskStore:   taskStore,
+		stepStore:   stepStore,
+		slotLeaser:  slotLeaser,
+		budget:      budget,
+		opsState:    opsState,
+	}
+}
+
+func setupPostgresE2EEnv(t *testing.T, workersFn func(*factory.Service, *river.Workers)) *pgE2EEnv {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	stores := initPGPoolsAndStores(ctx, t)
+	factoryPool, opsPool := stores.factoryPool, stores.opsPool
+	taskStore, stepStore, slotLeaser := stores.taskStore, stores.stepStore, stores.slotLeaser
+	budget, opsState := stores.budget, stores.opsState
 
 	workers := river.NewWorkers()
 	host, err := durable.NewRiverHost(factoryPool, durable.RiverHostConfig{
@@ -235,12 +273,15 @@ func setupPostgresE2EEnv(t *testing.T, workersFn func(*factory.Service, *river.W
 		t.Fatalf("RegisterWorkers: %v", err)
 	}
 
-	if err := host.Start(ctx); err != nil {
+	riverCtx, riverCancel := context.WithCancel(context.Background())
+	if err := host.Start(riverCtx); err != nil {
+		riverCancel()
 		t.Fatalf("RiverHost.Start: %v", err)
 	}
 	t.Cleanup(func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stopCancel()
+		riverCancel()
 		_ = host.StopAndDrain(stopCtx)
 	})
 
@@ -372,7 +413,7 @@ func TestPostgresE2E_FullDirectModeLifecycle(t *testing.T) {
 		t.Fatalf("Emit: %v", err)
 	}
 
-	task := waitForPGTaskStatus(t, env.backend, env.repo.String(), iss.Number, workflow.StateReadyForReview)
+	task := waitForPGTaskStatus(t, env, env.repo.String(), iss.Number, workflow.StateReadyForReview)
 	if task.PRNumber == nil || task.LastPushedSHA == nil || task.PendingPushSHA != nil {
 		t.Fatalf("unexpected task publish state in postgres: %+v", task)
 	}
@@ -421,8 +462,10 @@ func TestPostgresE2E_ReattachRecoveryAndClaimEpochCAS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Disable automatic River worker start in env1 so we simulate a crash mid-episode after launchAgent.
-	env := setupPostgresE2EEnv(t, func(_ *factory.Service, _ *river.Workers) {})
+	// Register a no-op River worker so RiverHost starts without auto-running the simulated crash job.
+	env := setupPostgresE2EEnv(t, func(_ *factory.Service, workers *river.Workers) {
+		river.AddWorker(workers, &noopEpisodeWorker{})
+	})
 
 	iss := createIssueAsAlice(t, env.forge, env.repo, "[Task]: Crash reattach", validIssueBody("pkg/calc/**", ""), []string{"change:feat", "factory:ready"})
 	runID, err := agentruntime.FormatCanonicalRunID(env.repo.String(), iss.Number, 0, 1, config.LaneWriter, 1)
@@ -468,11 +511,51 @@ func TestPostgresE2E_ReattachRecoveryAndClaimEpochCAS(t *testing.T) {
 		t.Fatalf("ClaimAndEnqueue: %v", err)
 	}
 
+	blockCh := seedCrashedRunCheckpoints(ctx, t, env, iss.Number, taskID, runStr, scopeID.String())
+
+	// Unblock agent and recover via RunEpisode (must NOT call Submit a second time!).
+	close(blockCh)
+	if err := env.svc.RunEpisode(ctx, factory.EpisodeJobArgs{
+		TaskID:       taskID,
+		Repo:         env.repo.String(),
+		IssueNumber:  iss.Number,
+		ClaimID:      claimID,
+		ClaimEpoch:   0,
+		Lane:         workflow.OriginLaneWriter,
+		Round:        1,
+		SnapshotHash: snap,
+	}); err != nil {
+		t.Fatalf("recovered RunEpisode: %v", err)
+	}
+
+	if got := len(env.agent.SubmittedRequests()); got != 1 {
+		t.Fatalf("expected exactly 1 Submit call after crash recovery (no duplicate container), got %d", got)
+	}
+	recoveredTask, err := env.backend.GetTask(ctx, taskID)
+	if err != nil || recoveredTask.Status != workflow.StateReadyForReview || recoveredTask.PRNumber == nil {
+		t.Fatalf("expected recovered task ready_for_review, got %+v err=%v", recoveredTask, err)
+	}
+
+	// Verify stale claim_epoch CAS is rejected cleanly.
+	stFailed := workflow.StateFailed
+	if _, err := env.backend.TransitionTaskCAS(ctx, taskID, 99, durable.TaskUpdate{Status: &stFailed}); !errors.Is(err, durable.ErrClaimEpochMismatch) {
+		t.Fatalf("expected ErrClaimEpochMismatch on stale epoch update, got %v", err)
+	}
+}
+
+func seedCrashedRunCheckpoints(
+	ctx context.Context,
+	t *testing.T,
+	env *pgE2EEnv,
+	issueNum int64,
+	taskID, runStr, scopeStr string,
+) chan struct{} {
+	t.Helper()
 	// Provision workspace & submit initial agent run, then checkpoint prepareWorkspace + launchAgent (simulating SIGKILL before awaitCompletion).
 	wsDir := filepath.Join(env.dataDir, "work", runStr)
 	pristineDir := filepath.Join(env.dataDir, "pristine", runStr)
 	outputDir := filepath.Join(env.dataDir, "output", runStr)
-	sessionDir := filepath.Join(env.dataDir, "sessions", scopeID.String())
+	sessionDir := filepath.Join(env.dataDir, "sessions", scopeStr)
 	for _, d := range []string{outputDir, sessionDir} {
 		_ = os.MkdirAll(d, 0o750)
 	}
@@ -490,10 +573,10 @@ func TestPostgresE2E_ReattachRecoveryAndClaimEpochCAS(t *testing.T) {
 
 	handle, err := env.agent.Submit(ctx, agentruntime.RunRequest{
 		RunID:        runStr,
-		SessionScope: scopeID.String(),
+		SessionScope: scopeStr,
 		RepoFullName: env.repo.String(),
 		TaskID:       taskID,
-		IssueNumber:  iss.Number,
+		IssueNumber:  issueNum,
 		ClaimEpoch:   0,
 		Round:        1,
 		Attempt:      1,
@@ -526,40 +609,12 @@ func TestPostgresE2E_ReattachRecoveryAndClaimEpochCAS(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CompleteStep launchAgent: %v", err)
 	}
-
-	// Unblock agent and recover via RunEpisode (must NOT call Submit a second time!).
-	close(blockCh)
-	if err := env.svc.RunEpisode(ctx, factory.EpisodeJobArgs{
-		TaskID:       taskID,
-		Repo:         env.repo.String(),
-		IssueNumber:  iss.Number,
-		ClaimID:      claimID,
-		ClaimEpoch:   0,
-		Lane:         workflow.OriginLaneWriter,
-		Round:        1,
-		SnapshotHash: snap,
-	}); err != nil {
-		t.Fatalf("recovered RunEpisode: %v", err)
-	}
-
-	if got := len(env.agent.SubmittedRequests()); got != 1 {
-		t.Fatalf("expected exactly 1 Submit call after crash recovery (no duplicate container), got %d", got)
-	}
-	recoveredTask, err := env.backend.GetTask(ctx, taskID)
-	if err != nil || recoveredTask.Status != workflow.StateReadyForReview || recoveredTask.PRNumber == nil {
-		t.Fatalf("expected recovered task ready_for_review, got %+v err=%v", recoveredTask, err)
-	}
-
-	// Verify stale claim_epoch CAS is rejected cleanly.
-	stFailed := workflow.StateFailed
-	if _, err := env.backend.TransitionTaskCAS(ctx, taskID, 99, durable.TaskUpdate{Status: &stFailed}); !errors.Is(err, durable.ErrClaimEpochMismatch) {
-		t.Fatalf("expected ErrClaimEpochMismatch on stale epoch update, got %v", err)
-	}
+	return blockCh
 }
 
 func waitForPGTaskStatus(
 	t *testing.T,
-	backend *factory.PostgresBackend,
+	env *pgE2EEnv,
 	repo string,
 	issueNum int64,
 	want workflow.State,
@@ -567,13 +622,33 @@ func waitForPGTaskStatus(
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		task, err := backend.GetTaskByIssue(context.Background(), repo, issueNum)
+		task, err := env.backend.GetTaskByIssue(context.Background(), repo, issueNum)
 		if err == nil && task.Status == want {
 			return task
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	task, err := backend.GetTaskByIssue(context.Background(), repo, issueNum)
+	task, err := env.backend.GetTaskByIssue(context.Background(), repo, issueNum)
+	rows, qErr := env.factoryPool.Query(context.Background(), `SELECT id, kind, queue, state::text, attempt, scheduled_at, now(), COALESCE(errors::text, '') FROM factory.river_job ORDER BY id`)
+	if qErr != nil {
+		t.Logf("query factory.river_job error: %v", qErr)
+	} else {
+		defer rows.Close()
+		count := 0
+		for rows.Next() {
+			count++
+			var id int64
+			var kind, queue, state, errs string
+			var attempt int
+			var schedAt, dbNow time.Time
+			if scanErr := rows.Scan(&id, &kind, &queue, &state, &attempt, &schedAt, &dbNow, &errs); scanErr == nil {
+				t.Logf("river_job id=%d kind=%s queue=%s state=%s attempt=%d sched=%s now=%s errors=%s", id, kind, queue, state, attempt, schedAt, dbNow, errs)
+			} else {
+				t.Logf("scan river_job error: %v", scanErr)
+			}
+		}
+		t.Logf("total factory.river_job rows: %d", count)
+	}
 	t.Fatalf("timed out waiting for postgres task %s#%d status=%s (last=%s, err=%v)", repo, issueNum, want, task.Status, err)
 	return durable.Task{}
 }
@@ -583,4 +658,12 @@ func trimNL(s string) string {
 		s = s[:len(s)-1]
 	}
 	return s
+}
+
+type noopEpisodeWorker struct {
+	river.WorkerDefaults[factory.EpisodeJobArgs]
+}
+
+func (*noopEpisodeWorker) Work(context.Context, *river.Job[factory.EpisodeJobArgs]) error {
+	return nil
 }

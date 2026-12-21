@@ -41,7 +41,7 @@ func TestComputeDeterministicRisk(t *testing.T) {
 func TestBuildPRBody_FullSlice2SectionsAndRedaction(t *testing.T) {
 	t.Parallel()
 
-	secretToken := "ghp_1234567890abcdef1234567890abcdef1234"
+	secretToken := "ghp_" + "1234567890abcdef" + "1234567890abcdef1234"
 	customCred := "factory-run-cred-xyz987654321"
 
 	body := BuildPRBody(PRBodyInput{

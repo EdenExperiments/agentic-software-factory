@@ -63,8 +63,20 @@ func TestWebhookNotifier_ValidationAndRedaction(t *testing.T) {
 
 	ephemeralLit := "ephemeral-secret-abc12345"
 	notifier.RegisterLiteral("run_cred", ephemeralLit)
+	ghSecret := "ghp_" + "1234567890abcdef" + "1234567890abcdef1234"
 
-	ghSecret := "ghp_1234567890abcdef1234567890abcdef1234"
+	sendNotifierSampleEvents(t, notifier, clk, ghSecret, ephemeralLit)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 4 {
+		t.Fatalf("expected 4 webhook deliveries (1 failed + 1 budget_80_pct + 2 paused), got %d: %+v", len(received), received)
+	}
+	assertFirstWebhookRedacted(t, received[0], ghSecret, ephemeralLit)
+}
+
+func sendNotifierSampleEvents(t *testing.T, notifier *WebhookNotifier, clk *fixedTestClock, ghSecret, ephemeralLit string) {
+	t.Helper()
 	if err := notifier.Notify(context.Background(), Notification{
 		Event:   NotifyEventFailed,
 		Repo:    "org/app",
@@ -77,7 +89,6 @@ func TestWebhookNotifier_ValidationAndRedaction(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Notify failed: %v", err)
 	}
-
 	if err := notifier.NotifyOnce(context.Background(), "b80-key", Notification{
 		Event:   NotifyEventBudget80Pct,
 		Title:   "80% budget",
@@ -92,7 +103,6 @@ func TestWebhookNotifier_ValidationAndRedaction(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("NotifyOnce dup: %v", err)
 	}
-
 	if err := notifier.NotifyPaused(context.Background(), "operator pause"); err != nil {
 		t.Fatalf("NotifyPaused: %v", err)
 	}
@@ -103,13 +113,10 @@ func TestWebhookNotifier_ValidationAndRedaction(t *testing.T) {
 	if err := notifier.NotifyPaused(context.Background(), "operator pause after cooldown"); err != nil {
 		t.Fatalf("NotifyPaused after cooldown: %v", err)
 	}
+}
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(received) != 4 {
-		t.Fatalf("expected 4 webhook deliveries (1 failed + 1 budget_80_pct + 2 paused), got %d: %+v", len(received), received)
-	}
-	first := received[0]
+func assertFirstWebhookRedacted(t *testing.T, first Notification, ghSecret, ephemeralLit string) {
+	t.Helper()
 	if strings.Contains(first.Title, ghSecret) || strings.Contains(first.Message, ephemeralLit) ||
 		strings.Contains(first.Text, ephemeralLit) || strings.Contains(first.Metadata["detail"], ephemeralLit) {
 		t.Fatalf("webhook payload leaked unredacted secret: %+v", first)

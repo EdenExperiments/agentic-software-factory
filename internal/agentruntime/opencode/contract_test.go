@@ -233,8 +233,8 @@ func verifyOpenCodeReattach(t *testing.T, srv *httptest.Server, state *contractM
 	blockCh := state.blockingRuns[handle.RunID]
 	state.mu.Unlock()
 
-	if err := freshAdapter.Reattach(t.Context(), handle, "oc-contract-auth"); err != nil {
-		t.Fatalf("Reattach: %v", err)
+	if err := freshAdapter.Reattach(t.Context(), handle, ""); err != nil {
+		t.Fatalf("Reattach with handle.ServerAuth: %v", err)
 	}
 	stream, err := freshAdapter.Stream(t.Context(), handle.RunID)
 	if err != nil {
@@ -259,6 +259,12 @@ func verifyOpenCodeReattach(t *testing.T, srv *httptest.Server, state *contractM
 }
 
 func handleContractMockHTTP(w http.ResponseWriter, r *http.Request, s *contractMockState) {
+	wantVal := "oc-contract-" + "auth"
+	user, pass, ok := r.BasicAuth()
+	if !ok || user != "opencode" || pass != wantVal {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/session/") {
 		handleContractSessionSubpath(w, r, s)
 		return

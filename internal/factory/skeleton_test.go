@@ -90,14 +90,14 @@ func initTestRemoteRepo(t *testing.T) (remoteDir, baseSHA string) {
 	runTestGit(t, "", "init", seedDir)
 
 	files := map[string]string{
-		"go.mod":                       "module example.com/demo\n\ngo 1.24\n",
-		"AGENTS.md":                    "# Demo Repo Rules\nKeep pkg/ pure.\n",
-		".golangci.yml":                "version: \"2\"\n",
-		"docs/decisions/0001-pure.md":  "# ADR-0001: Keep pkg pure\n\n## Context\nKeep pkg free of I/O.\n\n## Decision\nUse pure functions.\n",
-		"skills/go-test/SKILL.md":      "---\nname: go-test\ndescription: Test discipline\napplies_to_lanes: [writer]\n---\nAlways run scoped tests.\n",
-		"pkg/calc/calc.go":             "package calc\n\n// Add sums two integers.\nfunc Add(a, b int) int { return a + b }\n",
-		"pkg/calc/calc_test.go":        "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 { t.Fatal(\"bad\") }\n}\n",
-		"pkg/other/other.go":           "package other\n\n// Greet returns a greeting.\nfunc Greet() string { return \"hi\" }\n",
+		"go.mod":                      "module example.com/demo\n\ngo 1.24\n",
+		"AGENTS.md":                   "# Demo Repo Rules\nKeep pkg/ pure.\n",
+		".golangci.yml":               "version: \"2\"\n",
+		"docs/decisions/0001-pure.md": "# ADR-0001: Keep pkg pure\n\n## Context\nKeep pkg free of I/O.\n\n## Decision\nUse pure functions.\n",
+		"skills/go-test/SKILL.md":     "---\nname: go-test\ndescription: Test discipline\napplies_to_lanes: [writer]\n---\nAlways run scoped tests.\n",
+		"pkg/calc/calc.go":            "package calc\n\n// Add sums two integers.\nfunc Add(a, b int) int { return a + b }\n",
+		"pkg/calc/calc_test.go":       "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 { t.Fatal(\"bad\") }\n}\n",
+		"pkg/other/other.go":          "package other\n\n// Greet returns a greeting.\nfunc Greet() string { return \"hi\" }\n",
 	}
 	for rel, content := range files {
 		dst := filepath.Join(seedDir, filepath.FromSlash(rel))
@@ -240,6 +240,9 @@ func newSkeletonEnv(t *testing.T, opts ...func(*factory.ServiceConfig, *config.D
 	for _, fn := range opts {
 		fn(&scfg, &scfg.DaemonConfig)
 	}
+	if mb, ok := scfg.Backend.(*factory.MemoryBackend); ok {
+		backend = mb
+	}
 	svc, err := factory.NewService(scfg)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -350,7 +353,17 @@ func TestSkeleton_DirectModeHappyPathAndBlockedWakeup(t *testing.T) {
 	}
 
 	verifyHappyPRAndArtifacts(t, ctx, env, parent, parentTask)
+	assertParentMergeWakesChild(t, ctx, env, parent, child, parentTask)
+}
 
+func assertParentMergeWakesChild(
+	t *testing.T,
+	ctx context.Context,
+	env *skeletonEnv,
+	parent, child forge.Issue,
+	parentTask durable.Task,
+) {
+	t.Helper()
 	// Merge parent PR and close parent issue -> child wakes automatically via WakeBlockedBy!
 	if _, err := env.forge.MergePullRequest(env.repo, *parentTask.PRNumber, *parentTask.LastPushedSHA); err != nil {
 		t.Fatalf("MergePullRequest: %v", err)
@@ -399,7 +412,11 @@ func verifyHappyPRAndArtifacts(t *testing.T, ctx context.Context, env *skeletonE
 	if !strings.Contains(logMsg, "Co-authored-by: Alice Dev <77+alice@users.noreply.github.com>") {
 		t.Fatalf("pushed commit missing Co-authored-by trailer:\n%s", logMsg)
 	}
+	verifyRunArtifactsAndTracking(t, ctx, env, parent, task)
+}
 
+func verifyRunArtifactsAndTracking(t *testing.T, ctx context.Context, env *skeletonEnv, parent forge.Issue, task durable.Task) {
+	t.Helper()
 	reqs := env.agent.SubmittedRequests()
 	if len(reqs) == 0 || !strings.Contains(reqs[0].Prompt, "Keep pkg/ pure.") || !strings.Contains(reqs[0].Prompt, "## Skill: go-test") {
 		t.Fatalf("expected AGENTS.md and default-branch SkillDoc in Writer prompt")
@@ -418,7 +435,11 @@ func verifyHappyPRAndArtifacts(t *testing.T, ctx context.Context, env *skeletonE
 			t.Fatalf("missing artifact %q in %v", wantArt, listed)
 		}
 	}
+	verifyTrackedPRState(t, ctx, env, task)
+}
 
+func verifyTrackedPRState(t *testing.T, ctx context.Context, env *skeletonEnv, task durable.Task) {
+	t.Helper()
 	tracked, err := env.svc.IsTrackedPR(ctx, env.repo, *task.PRNumber)
 	if err != nil || !tracked {
 		t.Fatalf("expected IsTrackedPR=true, got %v err=%v", tracked, err)
@@ -510,11 +531,10 @@ func TestDispatcher_OwningPathsOverlapQueuesAndWakes(t *testing.T) {
 	}
 
 	close(blockCh)
+	t2Final := waitForTaskStatus(t, env.backend, env.repo.String(), iss2.Number, workflow.StateReadyForReview)
 	if err := env.svc.StopAndDrain(ctx); err != nil {
 		t.Fatalf("StopAndDrain: %v", err)
 	}
-
-	t2Final, _ := env.backend.GetTaskByIssue(ctx, env.repo.String(), iss2.Number)
 	if t2Final.Status != workflow.StateReadyForReview {
 		t.Fatalf("expected iss2 woken and completed after iss1 finished, got %+v", t2Final)
 	}
@@ -624,7 +644,9 @@ func TestEpisode_WatchdogEscalation_And_HumanReplyResume(t *testing.T) {
 	}
 	tResumed, _ := envHum.backend.GetTaskByIssue(ctx, envHum.repo.String(), issHum.Number)
 	if tResumed.Status != workflow.StateReadyForReview || tResumed.ClaimEpoch != 1 {
-		t.Fatalf("expected resumed epoch=1 ready_for_review, got %+v", tResumed)
+		gotIss, _ := envHum.forge.GetIssue(ctx, envHum.repo, issHum.Number)
+		gotCmts, _ := envHum.forge.ListIssueComments(ctx, envHum.repo, issHum.Number)
+		t.Fatalf("expected resumed epoch=1 ready_for_review, got %+v labels=%v comments=%+v", tResumed, gotIss.Labels, gotCmts)
 	}
 }
 
@@ -665,7 +687,12 @@ func TestEpisode_TerminalPolicyAndTransientInfra(t *testing.T) {
 func TestPublisher_422Race_PendingPushIdempotency_SlashCommands(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	verifyCreatePR422RaceRecovery(t, ctx)
+	verifySlashStopAndRetry(t, ctx)
+}
 
+func verifyCreatePR422RaceRecovery(t *testing.T, ctx context.Context) {
+	t.Helper()
 	// 1. CreatePR 422 duplicate race recovery + DryRunGitPusher idempotency.
 	env := newSkeletonEnv(t, func(scfg *factory.ServiceConfig, _ *config.DaemonConfig) {
 		scfg.GitPusher = factory.NewDryRunGitPusher(scfg.GitForge)
@@ -687,7 +714,10 @@ func TestPublisher_422Race_PendingPushIdempotency_SlashCommands(t *testing.T) {
 	if tRace.Status != workflow.StateReadyForReview || tRace.PRNumber == nil || *tRace.PRNumber != 99 {
 		t.Fatalf("expected recovered PR #99, got %+v", tRace)
 	}
+}
 
+func verifySlashStopAndRetry(t *testing.T, ctx context.Context) {
+	t.Helper()
 	// 2. /factory stop (rejects Triage, accepts >=write) and /factory retry.
 	envStop := newSkeletonEnv(t, func(scfg *factory.ServiceConfig, _ *config.DaemonConfig) {
 		scfg.Backend = factory.NewMemoryBackend(factory.MemoryBackendConfig{
@@ -731,7 +761,8 @@ func TestPublisher_422Race_PendingPushIdempotency_SlashCommands(t *testing.T) {
 	}
 	tRetried := waitForTaskStatus(t, envStop.backend, envStop.repo.String(), issStop.Number, workflow.StateReadyForReview)
 	if tRetried.ClaimEpoch != 1 || tRetried.PRNumber == nil {
-		t.Fatalf("expected retried task at epoch=1 ready_for_review with PR, got %+v", tRetried)
+		cmts, _ := envStop.forge.ListIssueComments(ctx, envStop.repo, issStop.Number)
+		t.Fatalf("expected retried task at epoch=1 ready_for_review with PR, got %+v comments=%+v", tRetried, cmts)
 	}
 }
 
