@@ -310,12 +310,12 @@ type NotificationsConfig struct {
 
 // EnrolledRepoConfig defines an enrolled repository and its polling/budget settings.
 type EnrolledRepoConfig struct {
-	Owner               string   `yaml:"owner"`
-	Name                string   `yaml:"name"`
-	Enabled             bool     `yaml:"enabled"`
-	MaxCostUSDPerDay    float64  `yaml:"max_cost_usd_per_day"`
-	ActivePollInterval  Duration `yaml:"active_poll_interval"`
-	IdlePollInterval    Duration `yaml:"idle_poll_interval"`
+	Owner              string   `yaml:"owner"`
+	Name               string   `yaml:"name"`
+	Enabled            bool     `yaml:"enabled"`
+	MaxCostUSDPerDay   float64  `yaml:"max_cost_usd_per_day"`
+	ActivePollInterval Duration `yaml:"active_poll_interval"`
+	IdlePollInterval   Duration `yaml:"idle_poll_interval"`
 }
 
 // RepoConfig represents the per-repository /factory.yml configuration.
@@ -397,10 +397,10 @@ type LaneExecutionConfig struct {
 
 // TrajectoryWatchdogConfig configures host-side $0 loop/stall detection.
 type TrajectoryWatchdogConfig struct {
-	Enabled                    bool    `yaml:"enabled"`
-	MaxIdenticalCheckFailures  int     `yaml:"max_identical_check_failures"`
-	MaxZeroEditTokenRatio      float64 `yaml:"max_zero_edit_token_ratio"`
-	EscalateModelOnce          bool    `yaml:"escalate_model_once"`
+	Enabled                   bool    `yaml:"enabled"`
+	MaxIdenticalCheckFailures int     `yaml:"max_identical_check_failures"`
+	MaxZeroEditTokenRatio     float64 `yaml:"max_zero_edit_token_ratio"`
+	EscalateModelOnce         bool    `yaml:"escalate_model_once"`
 }
 
 // RepoBudgetsConfig defines per-repo budget caps (clamped by daemon ceilings).
@@ -412,24 +412,24 @@ type RepoBudgetsConfig struct {
 
 // QualityConfig configures Tier-0/Tier-0.5 verification, protected paths, and guards.
 type QualityConfig struct {
-	AutoDetect              bool                   `yaml:"auto_detect"`
-	LanguagePack            string                 `yaml:"language_pack"`
-	OwningPathsEnforcement  string                 `yaml:"owning_paths_enforcement"`
-	AutoFixers              AutoFixersConfig       `yaml:"auto_fixers"`
-	MaxTier0Retries         int                    `yaml:"max_tier0_retries"`
-	MaxFilesChanged         int                    `yaml:"max_files_changed"`
-	MaxDiffLines            int                    `yaml:"max_diff_lines"`
-	DisallowBinaryFiles     bool                   `yaml:"disallow_binary_files"`
-	ProtectedPaths          []string               `yaml:"protected_paths"`
-	GuardedManifests        GuardedManifestsConfig `yaml:"guarded_manifests"`
-	Commands                QualityCommandsConfig  `yaml:"commands"`
-	RedToGreenOnFix         bool                   `yaml:"red_to_green_on_fix"`
-	MutationMinEfficacy     int                    `yaml:"mutation_min_efficacy"`
-	MutationMinMutants      int                    `yaml:"mutation_min_mutants"`
-	MutationTimeout         Duration               `yaml:"mutation_timeout"`
-	DiffCoverageMin         int                    `yaml:"diff_coverage_min"`
-	DisallowTestWeakening   bool                   `yaml:"disallow_test_weakening"`
-	CodeQuality             RepoCodeQualityConfig  `yaml:"code_quality"`
+	AutoDetect             bool                   `yaml:"auto_detect"`
+	LanguagePack           string                 `yaml:"language_pack"`
+	OwningPathsEnforcement string                 `yaml:"owning_paths_enforcement"`
+	AutoFixers             AutoFixersConfig       `yaml:"auto_fixers"`
+	MaxTier0Retries        int                    `yaml:"max_tier0_retries"`
+	MaxFilesChanged        int                    `yaml:"max_files_changed"`
+	MaxDiffLines           int                    `yaml:"max_diff_lines"`
+	DisallowBinaryFiles    bool                   `yaml:"disallow_binary_files"`
+	ProtectedPaths         []string               `yaml:"protected_paths"`
+	GuardedManifests       GuardedManifestsConfig `yaml:"guarded_manifests"`
+	Commands               QualityCommandsConfig  `yaml:"commands"`
+	RedToGreenOnFix        bool                   `yaml:"red_to_green_on_fix"`
+	MutationMinEfficacy    int                    `yaml:"mutation_min_efficacy"`
+	MutationMinMutants     int                    `yaml:"mutation_min_mutants"`
+	MutationTimeout        Duration               `yaml:"mutation_timeout"`
+	DiffCoverageMin        int                    `yaml:"diff_coverage_min"`
+	DisallowTestWeakening  bool                   `yaml:"disallow_test_weakening"`
+	CodeQuality            RepoCodeQualityConfig  `yaml:"code_quality"`
 }
 
 // AutoFixersConfig configures isolated scratch formatting commands.

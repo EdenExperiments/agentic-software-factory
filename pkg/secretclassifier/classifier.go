@@ -170,19 +170,35 @@ func (c *Classifier) MaxLiteralLen() int {
 	return maxLen
 }
 
+type spanFinding struct {
+	Finding
+	matchStart int
+}
+
 // Scan inspects input and returns all non-overlapping secret findings ordered
 // by byte offset.
 func (c *Classifier) Scan(input string) []Finding {
+	spans := c.scanSpans(input)
+	if len(spans) == 0 {
+		return nil
+	}
+	out := make([]Finding, len(spans))
+	for i := range spans {
+		out[i] = spans[i].Finding
+	}
+	assignLines(input, out)
+	return out
+}
+
+func (c *Classifier) scanSpans(input string) []spanFinding {
 	if input == "" {
 		return nil
 	}
-	raw := c.collectRawFindings(input)
+	raw := c.collectRawSpans(input)
 	if len(raw) == 0 {
 		return nil
 	}
-	resolved := resolveOverlaps(raw)
-	assignLines(input, resolved)
-	return resolved
+	return resolveSpanOverlaps(raw)
 }
 
 // ScanFile inspects file content with awareness of lockfile and metadata paths.
@@ -293,8 +309,8 @@ func (c *Classifier) RedactBytes(input []byte) []byte {
 	return b.Bytes()
 }
 
-func (c *Classifier) collectRawFindings(input string) []Finding {
-	var raw []Finding
+func (c *Classifier) collectRawSpans(input string) []spanFinding {
+	var raw []spanFinding
 	c.mu.RLock()
 	literals := make([]registeredLiteral, len(c.literals))
 	copy(literals, c.literals)
@@ -309,7 +325,7 @@ func (c *Classifier) collectRawFindings(input string) []Finding {
 	return raw
 }
 
-func appendLiteralMatches(dst []Finding, input, literal string) []Finding {
+func appendLiteralMatches(dst []spanFinding, input, literal string) []spanFinding {
 	idx := 0
 	for idx <= len(input)-len(literal) {
 		pos := strings.Index(input[idx:], literal)
@@ -318,17 +334,20 @@ func appendLiteralMatches(dst []Finding, input, literal string) []Finding {
 		}
 		start := idx + pos
 		end := start + len(literal)
-		dst = append(dst, Finding{
-			Rule:  "registered_literal",
-			Start: start,
-			End:   end,
+		dst = append(dst, spanFinding{
+			Finding: Finding{
+				Rule:  "registered_literal",
+				Start: start,
+				End:   end,
+			},
+			matchStart: start,
 		})
 		idx = end
 	}
 	return dst
 }
 
-func appendRuleMatches(dst []Finding, input string, rule ruleSpec) []Finding {
+func appendRuleMatches(dst []spanFinding, input string, rule ruleSpec) []spanFinding {
 	matches := rule.re.FindAllStringSubmatchIndex(input, -1)
 	for _, m := range matches {
 		start, end := matchSpan(m, rule.group)
@@ -343,10 +362,13 @@ func appendRuleMatches(dst []Finding, input string, rule ruleSpec) []Finding {
 		if rule.validate != nil && !rule.validate(full, secret) {
 			continue
 		}
-		dst = append(dst, Finding{
-			Rule:  rule.name,
-			Start: start,
-			End:   end,
+		dst = append(dst, spanFinding{
+			Finding: Finding{
+				Rule:  rule.name,
+				Start: start,
+				End:   end,
+			},
+			matchStart: m[0],
 		})
 	}
 	return dst
@@ -360,14 +382,14 @@ func matchSpan(m []int, group int) (int, int) {
 	return m[idx], m[idx+1]
 }
 
-func resolveOverlaps(raw []Finding) []Finding {
+func resolveSpanOverlaps(raw []spanFinding) []spanFinding {
 	sort.SliceStable(raw, func(i, j int) bool {
 		if raw[i].Start != raw[j].Start {
 			return raw[i].Start < raw[j].Start
 		}
 		return (raw[i].End - raw[i].Start) > (raw[j].End - raw[j].Start)
 	})
-	var out []Finding
+	var out []spanFinding
 	lastEnd := 0
 	for _, f := range raw {
 		if f.Start < lastEnd {

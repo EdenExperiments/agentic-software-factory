@@ -26,7 +26,10 @@ func (s *Service) Emit(ctx context.Context, event ingress.DomainEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return s.dispatchDomainEvent(ctx, event)
+}
 
+func (s *Service) dispatchDomainEvent(ctx context.Context, event ingress.DomainEvent) error {
 	switch event.Type {
 	case ingress.EventIssueOpened, ingress.EventIssueEdited, ingress.EventIssueLabeled, ingress.EventIssueReopened:
 		return s.handleIssueUpsertEvent(ctx, event)
@@ -265,13 +268,23 @@ func (s *Service) handleCommentEvent(ctx context.Context, event ingress.DomainEv
 	if s.isBotActor(event.Actor) || isFactoryMarkerComment(event.CommentBody) {
 		return nil
 	}
+	if handled, err := s.tryHandleCommentSlashCommand(ctx, event); handled {
+		return err
+	}
+	return s.resumeTaskOnHumanComment(ctx, event)
+}
+
+func (s *Service) tryHandleCommentSlashCommand(ctx context.Context, event ingress.DomainEvent) (bool, error) {
 	if event.Command != nil {
-		return s.executeSlashCommand(ctx, event, string(event.Command.Name), event.Command.RawArgs, event.Command.Permission, true)
+		return true, s.executeSlashCommand(ctx, event, string(event.Command.Name), event.Command.RawArgs, event.Command.Permission, true)
 	}
 	if cmd, rawArgs, ok := parseCommentSlashCommand(event.CommentBody); ok {
-		return s.executeSlashCommand(ctx, event, cmd, rawArgs, "", false)
+		return true, s.executeSlashCommand(ctx, event, cmd, rawArgs, "", false)
 	}
+	return false, nil
+}
 
+func (s *Service) resumeTaskOnHumanComment(ctx context.Context, event ingress.DomainEvent) error {
 	targetIssue := event.IssueNumber
 	if targetIssue <= 0 {
 		return nil

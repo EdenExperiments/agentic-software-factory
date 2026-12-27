@@ -33,10 +33,10 @@ var defaultAllowedChangeLabels = []string{
 }
 
 var (
-	headingPattern   = regexp.MustCompile(`^(?:#{2,3})\s+(.+?)\s*$`)
-	acPattern        = regexp.MustCompile(`^(?:[-*]\s*|\d+\.\s*)?(AC-\d+)\s*[:.\-]\s*(.+)$`)
-	blockerPattern   = regexp.MustCompile(`(?i)(?:blocked\s+by\s+)?(?:([a-z0-9_.-]+/[a-z0-9_.-]+))?#(\d+)`)
-	nonSlugPattern   = regexp.MustCompile(`[^a-z0-9]+`)
+	headingPattern = regexp.MustCompile(`^(?:#{2,3})\s+(.+?)\s*$`)
+	acPattern      = regexp.MustCompile(`^(?:[-*]\s*|\d+\.\s*)?(AC-\d+)\s*[:.\-]\s*(.+)$`)
+	blockerPattern = regexp.MustCompile(`(?i)(?:blocked\s+by\s+)?(?:([a-z0-9_.-]+/[a-z0-9_.-]+))?#(\d+)`)
+	nonSlugPattern = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
 // AcceptanceCriterion represents a numbered acceptance criterion (AC-1..N).
@@ -280,19 +280,19 @@ func splitMarkdownSections(body string) map[string]string {
 }
 
 var sectionKeyAliases = map[string]string{
-	"summary":             "summary",
-	"goal":                "summary",
-	"scope_owning_paths":  "scope_owning_paths",
-	"scope & owning paths": "scope_owning_paths",
-	"owning paths":        "scope_owning_paths",
-	"owning_paths":        "scope_owning_paths",
-	"acceptance_criteria": "acceptance_criteria",
-	"acceptance criteria": "acceptance_criteria",
-	"verification":        "verification",
-	"verification command": "verification",
+	"summary":               "summary",
+	"goal":                  "summary",
+	"scope_owning_paths":    "scope_owning_paths",
+	"scope & owning paths":  "scope_owning_paths",
+	"owning paths":          "scope_owning_paths",
+	"owning_paths":          "scope_owning_paths",
+	"acceptance_criteria":   "acceptance_criteria",
+	"acceptance criteria":   "acceptance_criteria",
+	"verification":          "verification",
+	"verification command":  "verification",
 	"verification commands": "verification",
-	"out_of_scope":        "out_of_scope",
-	"out of scope":        "out_of_scope",
+	"out_of_scope":          "out_of_scope",
+	"out of scope":          "out_of_scope",
 }
 
 func canonicalSectionKey(heading string) string {

@@ -153,11 +153,11 @@ func (h *chaosHarness) transitionTaskCAS(expectedEpoch int64, upd durable.TaskUp
 	return nil
 }
 
-func (h *chaosHarness) getCompletedStep(runID, step string) (durable.StepRecord, bool) {
+func (h *chaosHarness) hasCompletedStep(runID, step string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	rec, ok := h.steps[h.stepKey(runID, step)]
-	return rec, ok && rec.Status == durable.StepStatusCompleted
+	return ok && rec.Status == durable.StepStatusCompleted
 }
 
 func (h *chaosHarness) beginStep(runID, step string) {
@@ -288,7 +288,7 @@ func (h *chaosHarness) runEpisode(ctx context.Context, bootID string, epoch int6
 }
 
 func (h *chaosHarness) execMemoized(runID, step string, out any, crash *crashPoint) error {
-	if _, done := h.getCompletedStep(runID, step); done {
+	if h.hasCompletedStep(runID, step) {
 		return nil
 	}
 	h.beginStep(runID, step)
@@ -306,7 +306,7 @@ func (h *chaosHarness) execMemoized(runID, step string, out any, crash *crashPoi
 }
 
 func (h *chaosHarness) execLaunch(runID, bootID string, crash *crashPoint) error {
-	if _, done := h.getCompletedStep(runID, stepLaunch); done {
+	if h.hasCompletedStep(runID, stepLaunch) {
 		return nil
 	}
 	h.beginStep(runID, stepLaunch)
@@ -337,7 +337,7 @@ func (h *chaosHarness) execLaunch(runID, bootID string, crash *crashPoint) error
 }
 
 func (h *chaosHarness) execGate(runID string, epoch int64, crash *crashPoint) error {
-	if _, done := h.getCompletedStep(runID, stepGate); done {
+	if h.hasCompletedStep(runID, stepGate) {
 		return nil
 	}
 	h.beginStep(runID, stepGate)
@@ -359,7 +359,7 @@ func (h *chaosHarness) execGate(runID string, epoch int64, crash *crashPoint) er
 }
 
 func (h *chaosHarness) execPushAndPR(runID string, epoch int64, crash *crashPoint) error {
-	if _, done := h.getCompletedStep(runID, stepPush); done {
+	if h.hasCompletedStep(runID, stepPush) {
 		return nil
 	}
 	h.beginStep(runID, stepPush)

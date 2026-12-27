@@ -109,11 +109,9 @@ func computeMutationDelta(m gate.MutationReport) int {
 func hasMultipleDirs(files []string) bool {
 	first := ""
 	for _, f := range files {
-		dir := f
+		dir := "."
 		if idx := strings.LastIndex(f, "/"); idx >= 0 {
 			dir = f[:idx]
-		} else {
-			dir = "."
 		}
 		if first == "" {
 			first = dir

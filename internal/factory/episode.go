@@ -278,26 +278,46 @@ func (s *Service) runPreWriteTriageStage(ctx context.Context, st *episodeState) 
 	if st.task.Status != workflow.StatePreWriteTriage {
 		return false, nil
 	}
-	approved := st.task.TriageApprovedSnapshotHash != nil && *st.task.TriageApprovedSnapshotHash == st.args.SnapshotHash
-	if !approved && s.triageGate != nil {
-		clarifyMsg, pauseForHuman, err := s.evaluatePreWriteTriageGate(ctx, st)
-		if err != nil {
-			return true, s.handleEpisodeClassifiedError(ctx, st, err)
-		}
-		if pauseForHuman {
-			return true, s.pauseEpisodeForHumanInput(ctx, st, clarifyMsg)
-		}
-	} else if !approved && s.llmCompletion != nil &&
-		(st.repoCfg.IssueContract.Mode == "lightweight" || riskMeetsFloor(st.riskTier, st.repoCfg.Execution.PreWriteTriage.RiskFloor)) {
-		clarifyMsg, pauseForHuman, err := s.evaluatePreWriteTriageLLM(ctx, st)
-		if err != nil {
-			return true, s.handleEpisodeClassifiedError(ctx, st, err)
-		}
-		if pauseForHuman {
-			return true, s.pauseEpisodeForHumanInput(ctx, st, clarifyMsg)
-		}
+	if stop, err := s.runPreWriteTriageCheck(ctx, st); stop || err != nil {
+		return stop, err
 	}
+	return s.advancePastPreWriteTriage(ctx, st)
+}
 
+func (s *Service) runPreWriteTriageCheck(ctx context.Context, st *episodeState) (bool, error) {
+	if isTriageSnapshotApproved(st) {
+		return false, nil
+	}
+	clarifyMsg, pauseForHuman, err := s.evaluatePreWriteTriageDecision(ctx, st)
+	if err != nil {
+		return true, s.handleEpisodeClassifiedError(ctx, st, err)
+	}
+	if pauseForHuman {
+		return true, s.pauseEpisodeForHumanInput(ctx, st, clarifyMsg)
+	}
+	return false, nil
+}
+
+func isTriageSnapshotApproved(st *episodeState) bool {
+	return st.task.TriageApprovedSnapshotHash != nil && *st.task.TriageApprovedSnapshotHash == st.args.SnapshotHash
+}
+
+func (s *Service) evaluatePreWriteTriageDecision(ctx context.Context, st *episodeState) (string, bool, error) {
+	if s.triageGate != nil {
+		return s.evaluatePreWriteTriageGate(ctx, st)
+	}
+	if s.llmCompletion != nil && shouldRunLegacyPreWriteTriageLLM(st) {
+		return s.evaluatePreWriteTriageLLM(ctx, st)
+	}
+	return "", false, nil
+}
+
+func shouldRunLegacyPreWriteTriageLLM(st *episodeState) bool {
+	return st.repoCfg.IssueContract.Mode == "lightweight" ||
+		riskMeetsFloor(st.riskTier, st.repoCfg.Execution.PreWriteTriage.RiskFloor)
+}
+
+func (s *Service) advancePastPreWriteTriage(ctx context.Context, st *episodeState) (bool, error) {
 	tr, err := workflow.Transition(st.task.Status, workflow.EventTriagePassed, workflow.TransitionContext{
 		ClaimEpoch:  st.task.ClaimEpoch,
 		OriginLane:  st.task.OriginLane,
@@ -771,6 +791,8 @@ func (s *Service) runPrePushReviewAndRoute(
 		return true, s.publishConvergedEpisode(ctx, st, payload)
 	case factoryreview.OutcomeSendBack:
 		return s.handleReviewSendBack(ctx, st, res)
+	case factoryreview.OutcomeNeedsAttention:
+		return true, s.publishDraftNeedsAttentionEpisode(ctx, st, payload, res)
 	default:
 		return true, s.publishDraftNeedsAttentionEpisode(ctx, st, payload, res)
 	}

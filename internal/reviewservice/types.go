@@ -337,11 +337,3 @@ func ptrInt64(v int) *int64 {
 	n := int64(v)
 	return &n
 }
-
-func ptrInt64Pos(v int64) *int64 {
-	if v <= 0 {
-		return nil
-	}
-	n := v
-	return &n
-}

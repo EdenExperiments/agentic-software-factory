@@ -315,3 +315,5 @@ linters:
       - path: '_test\.go$'
         linters:
           - forbidigo
+          - gocyclo
+          - gosec

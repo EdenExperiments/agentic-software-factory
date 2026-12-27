@@ -559,41 +559,49 @@ func evaluateGoldenChecks(wsDir, outDir string, checks []GoldenCheck) (int, []st
 func evalOneCheck(root *os.Root, outDir string, chk GoldenCheck) error {
 	switch chk.Kind {
 	case "bundle_exists":
-		info, err := os.Stat(filepath.Join(outDir, "run.bundle"))
-		if err != nil || info.Size() == 0 {
-			return errors.New("expected non-empty run.bundle")
-		}
-		return nil
+		return evalCheckBundleExists(outDir)
 	case "file_exists":
 		_, err := root.Stat(chk.File)
 		return err
 	case "file_absent":
-		_, err := root.Stat(chk.File)
-		if err == nil {
-			return fmt.Errorf("expected %q to be absent", chk.File)
-		}
-		return nil
+		return evalCheckFileAbsent(root, chk.File)
 	case "must_contain":
-		data, err := root.ReadFile(chk.File)
-		if err != nil {
-			return err
-		}
-		if !strings.Contains(string(data), chk.Pattern) {
-			return fmt.Errorf("%q missing substring %q", chk.File, chk.Pattern)
-		}
-		return nil
+		return evalCheckFileContains(root, chk.File, chk.Pattern, true)
 	case "must_not_contain":
-		data, err := root.ReadFile(chk.File)
-		if err != nil {
-			return err
-		}
-		if strings.Contains(string(data), chk.Pattern) {
-			return fmt.Errorf("%q unexpectedly contains %q", chk.File, chk.Pattern)
-		}
-		return nil
+		return evalCheckFileContains(root, chk.File, chk.Pattern, false)
 	default:
 		return fmt.Errorf("unknown check kind %q", chk.Kind)
 	}
+}
+
+func evalCheckBundleExists(outDir string) error {
+	info, err := os.Stat(filepath.Join(outDir, "run.bundle"))
+	if err != nil || info.Size() == 0 {
+		return errors.New("expected non-empty run.bundle")
+	}
+	return nil
+}
+
+func evalCheckFileAbsent(root *os.Root, file string) error {
+	if _, err := root.Stat(file); err == nil {
+		return fmt.Errorf("expected %q to be absent", file)
+	}
+	return nil
+}
+
+func evalCheckFileContains(root *os.Root, file, pattern string, wantPresent bool) error {
+	data, err := root.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	found := strings.Contains(string(data), pattern)
+	if wantPresent && !found {
+		return fmt.Errorf("%q missing substring %q", file, pattern)
+	}
+	if !wantPresent && found {
+		return fmt.Errorf("%q unexpectedly contains %q", file, pattern)
+	}
+	return nil
 }
 
 func evaluateGoldenReview(

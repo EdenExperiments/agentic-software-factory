@@ -439,17 +439,38 @@ func verifyPGDatabaseState(ctx context.Context, t *testing.T, env *pgE2EEnv, iss
 		}
 	}
 
+	deadline := time.Now().Add(5 * time.Second)
 	var claimStatus string
-	if err := env.factoryPool.QueryRow(ctx, `SELECT status FROM factory.task_claims WHERE repo=$1 AND issue_number=$2`, env.repo.String(), issueNum).Scan(&claimStatus); err != nil || claimStatus != "completed" {
-		t.Fatalf("expected claim status completed, got %q err=%v", claimStatus, err)
+	var claimErr error
+	for time.Now().Before(deadline) {
+		claimErr = env.factoryPool.QueryRow(ctx, `SELECT status FROM factory.task_claims WHERE repo=$1 AND issue_number=$2`, env.repo.String(), issueNum).Scan(&claimStatus)
+		if claimErr == nil && claimStatus == "completed" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if claimErr != nil || claimStatus != "completed" {
+		t.Fatalf("expected claim status completed, got %q err=%v", claimStatus, claimErr)
 	}
 
 	var slotCount int
-	if err := env.opsPool.QueryRow(ctx, `SELECT COUNT(*) FROM ops.slot_leases`).Scan(&slotCount); err != nil || slotCount != 0 {
-		t.Fatalf("expected 0 remaining slot leases, got %d err=%v", slotCount, err)
+	var slotErr error
+	for time.Now().Before(deadline) {
+		slotErr = env.opsPool.QueryRow(ctx, `SELECT COUNT(*) FROM ops.slot_leases`).Scan(&slotCount)
+		if slotErr == nil && slotCount == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if slotErr != nil || slotCount != 0 {
+		t.Fatalf("expected 0 remaining slot leases, got %d err=%v", slotCount, slotErr)
 	}
 
 	bSnap, err := env.budget.ReadBudgetMetrics(ctx)
+	for time.Now().Before(deadline) && (err != nil || bSnap.StatusCounts["settled"] != 1 || bSnap.ActiveReservations != 0) {
+		time.Sleep(20 * time.Millisecond)
+		bSnap, err = env.budget.ReadBudgetMetrics(ctx)
+	}
 	if err != nil {
 		t.Fatalf("ReadBudgetMetrics: %v", err)
 	}

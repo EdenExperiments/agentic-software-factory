@@ -237,10 +237,10 @@ func setupReadRepoFileFixture(t *testing.T) string {
 		t.Fatalf("mkdir sub: %v", err)
 	}
 	for link, target := range map[string]string{
-		filepath.Join(rootDir, "escape-abs.txt"):         outsideFile,
-		filepath.Join(rootDir, "sub", "escape-rel.txt"):  filepath.Join("..", filepath.Base(outsideDir), "host-secret.txt"),
-		filepath.Join(rootDir, "sub", "escape-dir"):      outsideDir,
-		filepath.Join(rootDir, "sub", "ok-link.txt"):     "../inside.txt",
+		filepath.Join(rootDir, "escape-abs.txt"):        outsideFile,
+		filepath.Join(rootDir, "sub", "escape-rel.txt"): filepath.Join("..", filepath.Base(outsideDir), "host-secret.txt"),
+		filepath.Join(rootDir, "sub", "escape-dir"):     outsideDir,
+		filepath.Join(rootDir, "sub", "ok-link.txt"):    "../inside.txt",
 	} {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatalf("symlink %s -> %s: %v", link, target, err)

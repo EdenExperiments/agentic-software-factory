@@ -23,23 +23,30 @@ Dependencies flow strictly downward. Compile-time `internal/` encapsulation plus
 ## 3. Portable Skills Sync Rule (`skills/` ↔ `.agents/skills/`)
 
 - Author skills in `skills/<name>/SKILL.md` using `agentskills.io` YAML frontmatter (`name`, `description`, `applies_to_tiers`, `applies_to_lanes`), keeping each file concise (`< 1,500` tokens; strict `2,000`-token ceiling).
-- Maintain **exact byte-for-byte synced copies** in `.agents/skills/<name>/SKILL.md`.
+- Maintain **exact byte-for-byte synced copies** in `.agents/skills/<name>/SKILL.md` (currently 10 synced skills).
 - **Never use symlinks** (`core.symlinks=false` during host `git bundle` ingestion rejects them).
 
 ## 4. In-Place Documentation Hygiene
 
 - `docs/architecture/*.md` and `docs/decisions/*.md` are **living current-state specifications**.
 - Always revise in place and delete stale/superseded text rather than appending changelogs or keeping conflicting historical decisions (retain historical numbers only for eval/measurement baselines).
-- ADRs (`docs/decisions/0001..0008`) are explicitly challengeable during planning when requirements or constraints shift.
+- ADRs (`docs/decisions/0001..0009`) are explicitly challengeable during planning when requirements or constraints shift.
 
-## 5. Verification Commands
+## 5. Verification Commands & Two-Stage Cold Review
 
 Run the `Makefile` targets before handoff:
 
-- **Full local suite:** `make check` (`lint`, `arch-lint`, `deadcode`, `vuln`, `semgrep`, `check-skills`, `secretscan`, `test`)
-- **Tests & race/flake:** `make test` (`go test -race -shuffle=on ./...`)
+- **Toolchain & hooks:** `make toolchain-install` (idempotent local CI binary bootstrap), `make toolchain-check`, `make install-hooks` (enables `.githooks/pre-commit` secret scan and `.githooks/pre-push` format/skills/docs/secret/vet/race gate)
+- **Full local suite:** `make check` (`lint`, `arch-lint`, `deadcode`, `vuln`, `semgrep`, `check-skills`, `check-docs`, `secretscan`, `test`)
+- **Tests & flake:** `make test` (`go test -race -shuffle=on ./...`), `make test-flake` (`go test -race -shuffle=on -count=2 ./...`)
 - **Lint & architecture:** `make lint` (`golangci-lint run ./...`), `make arch-lint` (`go-arch-lint check --arch-file .arch-lint.yml`), `make deadcode`, `make vuln` (`govulncheck ./...`)
 - **Tier-0 mutation testing:** `make mutation` (`gremlins unleash ./pkg/...`)
-- **Offline SAST & secrets:** `make semgrep` (`semgrep --config .semgrep/rules.yml --metrics=off .`), `make secretscan`, `make install-hooks`
-- **Skills sync & symlink check:** `make check-skills` (runs `diff -ruN skills .agents/skills` and verifies `find skills .agents/skills -type l` is empty)
-- **Local database & toolchain:** `make db-up` / `make db-down`, `make toolchain-check`
+- **Offline SAST, secrets & docs:** `make semgrep` (`semgrep --config .semgrep/rules.yml --metrics=off .`), `make secretscan`, `make check-docs` (doc links, in-place hygiene, optional PR diff bounds)
+- **Skills sync & symlink check:** `make check-skills` (verifies all 10 synced skills via `diff -ruN skills .agents/skills` and zero symlinks)
+- **Local database:** `make db-up` / `make db-down`
+
+**Two-Stage Cold Review** (full playbook in `skills/two-stage-cold-review/SKILL.md`):
+
+- **Stage 1 (`gate-verifier`):** Runs real `make check`, `make test-flake`, `make mutation` (when `pkg/**` changes), `cmd/factoryd` wiring/canary smoke tests, and PR diff-bounds / protected-path checks.
+- **Stage 2 (`adversarial-reviewer`):** Reviews cold from **only** `git diff`, Task ACs, and relevant ADRs (never author rationale/transcript), hunting unwired code, fail-closed/security edge cases, tautological tests (requiring Red-to-Green revert-proof on fixes), and doc/ADR drift.
+- **Independent fix loop:** Reviewers report concrete findings; authors fix; both stages re-verify before merge or handoff.

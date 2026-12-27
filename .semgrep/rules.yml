@@ -10,6 +10,14 @@ rules:
           - pattern: $A == $B
           - pattern: $A != $B
           - pattern: bytes.Equal($A, $B)
+      - pattern-not: '$A == ""'
+      - pattern-not: '$A != ""'
+      - pattern-not: '"" == $A'
+      - pattern-not: '"" != $A'
+      - pattern-not: $A == nil
+      - pattern-not: $A != nil
+      - pattern-not: nil == $A
+      - pattern-not: nil != $A
       - metavariable-regex:
           metavariable: $A
           regex: (?i).*(secret|token|signature|sig|hmac|digest|apikey|api_key|password|passwd).*
@@ -94,3 +102,107 @@ rules:
           - pattern: exec.CommandContext($CTX, "git", ...)
       - pattern-not: exec.Command("git", "-c", "core.hooksPath=/dev/null", ...)
       - pattern-not: exec.CommandContext($CTX, "git", "-c", "core.hooksPath=/dev/null", ...)
+
+  - id: go-http-client-without-checkredirect
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - internal/llmproxy/
+        - internal/forge/
+      exclude:
+        - "*_test.go"
+    message: >-
+      http.Client in internal/llmproxy/ or internal/forge/ must configure an explicit
+      non-nil CheckRedirect policy (and must not use http.DefaultClient, http.Get/Post/Head,
+      or new(http.Client)) so 3xx redirects cannot leak upstream credentials or redirect
+      requests to untrusted hosts.
+    pattern-either:
+      - patterns:
+          - pattern: 'http.Client{...}'
+          - pattern-not: 'http.Client{..., CheckRedirect: $FN, ...}'
+      - pattern: 'http.Client{..., CheckRedirect: nil, ...}'
+      - pattern: http.DefaultClient
+      - pattern: http.Get(...)
+      - pattern: http.Post(...)
+      - pattern: http.PostForm(...)
+      - pattern: http.Head(...)
+      - pattern: new(http.Client)
+
+  - id: go-docker-run-missing-pull-never
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - internal/agentruntime/
+      exclude:
+        - "*_test.go"
+    message: >-
+      Sandbox docker run invocations and argument builders in internal/agentruntime/ must
+      unconditionally include --pull=never in the run slice literal or call so containers
+      only execute pre-loaded, digest-pinned local images without implicit network pulls.
+    pattern-either:
+      - patterns:
+          - pattern: '[]string{"run", ...}'
+          - pattern-not: '[]string{"run", ..., "--pull=never", ...}'
+      - patterns:
+          - pattern-either:
+              - pattern: exec.Command("docker", "run", ...)
+              - pattern: exec.CommandContext($CTX, "docker", "run", ...)
+              - pattern: $R.Run($CTX, "docker", "run", ...)
+              - pattern: $R.runCommandSplit($CTX, "docker", "run", ...)
+          - pattern-not: exec.Command("docker", "run", ..., "--pull=never", ...)
+          - pattern-not: exec.CommandContext($CTX, "docker", "run", ..., "--pull=never", ...)
+          - pattern-not: $R.Run($CTX, "docker", "run", ..., "--pull=never", ...)
+          - pattern-not: $R.runCommandSplit($CTX, "docker", "run", ..., "--pull=never", ...)
+
+  - id: go-ops-unprotected-mutating-route
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - internal/ops/
+      exclude:
+        - "*_test.go"
+    message: >-
+      Mutating or method-agnostic HTTP routes (POST, PUT, PATCH, DELETE, or unprefixed "/...")
+      in internal/ops/ must be registered on a dedicated ServeMux wrapped with
+      withHostMiddleware, withOriginMiddleware, and withAuthMiddleware (never on
+      http.DefaultServeMux or an unwrapped ServeMux).
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: http.HandleFunc($ROUTE, ...)
+              - pattern: http.Handle($ROUTE, ...)
+          - metavariable-regex:
+              metavariable: $ROUTE
+              regex: '^"((POST|PUT|PATCH|DELETE)\s+|/)'
+      - patterns:
+          - pattern-either:
+              - pattern: $MUX.HandleFunc($ROUTE, ...)
+              - pattern: $MUX.Handle($ROUTE, ...)
+          - pattern-not: http.HandleFunc($ROUTE, ...)
+          - pattern-not: http.Handle($ROUTE, ...)
+          - metavariable-regex:
+              metavariable: $ROUTE
+              regex: '^"((POST|PUT|PATCH|DELETE)\s+|/)'
+          - pattern-not-inside: |
+              func ($S $T) $F(...) http.Handler {
+                ...
+                return $S.withTraceMiddleware(
+                  $S.withHostMiddleware(
+                    $S.withOriginMiddleware(
+                      $S.withAuthMiddleware($MUX),
+                    ),
+                  ),
+                )
+              }
+          - pattern-not-inside: |
+              func ($S $T) $F(...) http.Handler {
+                ...
+                return $S.withHostMiddleware(
+                  $S.withOriginMiddleware(
+                    $S.withAuthMiddleware($MUX),
+                  ),
+                )
+              }

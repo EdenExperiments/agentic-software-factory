@@ -108,11 +108,11 @@ func TestEvaluateDispatchGate_StepFailures(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name         string
-		mutate       func(*DispatchGateInput)
-		wantStep     int
-		wantBlocked  bool
-		wantOverlap  bool
+		name        string
+		mutate      func(*DispatchGateInput)
+		wantStep    int
+		wantBlocked bool
+		wantOverlap bool
 	}{
 		{
 			name: "step1_rejects_public_repo_when_disallowed",

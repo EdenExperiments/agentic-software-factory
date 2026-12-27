@@ -38,10 +38,19 @@ func writeOutput(outPath string, data []byte, stdout io.Writer) error {
 	}
 	clean := filepath.Clean(outPath)
 	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return fmt.Errorf("invalid output path %q", outPath)
+	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create output directory %q: %w", dir, err)
 	}
-	if err := os.WriteFile(clean, data, 0o600); err != nil {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open output directory %q: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.WriteFile(base, data, 0o600); err != nil {
 		return fmt.Errorf("write output %q: %w", clean, err)
 	}
 	return nil

@@ -275,8 +275,8 @@ func handleTestOpenPRs(w http.ResponseWriter, r *http.Request, baseTime time.Tim
 	_ = json.NewEncoder(w).Encode([]map[string]any{
 		{
 			"id": 100, "number": 10, "title": "PR 10", "state": "open", "draft": true,
-			"head": map[string]any{"ref": "feat/10", "sha": "sha-pr-10"},
-			"base": map[string]any{"ref": "main", "sha": "sha-base"},
+			"head":       map[string]any{"ref": "feat/10", "sha": "sha-pr-10"},
+			"base":       map[string]any{"ref": "main", "sha": "sha-base"},
 			"created_at": baseTime.Add(-5 * time.Second), "updated_at": baseTime,
 		},
 	})

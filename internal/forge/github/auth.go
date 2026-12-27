@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -103,10 +104,7 @@ func NewAppAuthProvider(cfg AppAuthConfig) (*AppAuthProvider, error) {
 		baseURL = defaultGitHubAPIBaseURL
 	}
 
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
-	}
+	httpClient := buildNoRedirectHTTPClient(cfg.HTTPClient)
 
 	return &AppAuthProvider{
 		appID:          cfg.AppID,
@@ -116,6 +114,66 @@ func NewAppAuthProvider(cfg AppAuthConfig) (*AppAuthProvider, error) {
 		httpClient:     httpClient,
 		clock:          cfg.Clock,
 	}, nil
+}
+
+// ErrRedirectDisallowed is returned when a GitHub API or auth endpoint responds
+// with a 3xx redirect, preventing credential exfiltration and SSRF.
+var ErrRedirectDisallowed = errors.New("github http client: redirects are disallowed")
+
+func buildNoRedirectHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		return &http.Client{
+			Timeout:       defaultHTTPTimeout,
+			CheckRedirect: rejectGitHubRedirects,
+		}
+	}
+	cloned := *base
+	if cloned.Timeout == 0 {
+		cloned.Timeout = defaultHTTPTimeout
+	}
+	cloned.CheckRedirect = rejectGitHubRedirects
+	return &cloned
+}
+
+func rejectGitHubRedirects(req *http.Request, _ []*http.Request) error {
+	if req != nil && req.URL != nil {
+		return fmt.Errorf("%w: refusing redirect to %s://%s%s", ErrRedirectDisallowed, req.URL.Scheme, req.URL.Host, req.URL.Path)
+	}
+	return ErrRedirectDisallowed
+}
+
+// sanitizeHTTPClientError prevents *url.Error.URL (which net/http overwrites
+// with the raw redirect Location header on CheckRedirect failures) from leaking
+// query tokens, fragments, or userinfo in returned error messages.
+func sanitizeHTTPClientError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	if errors.Is(urlErr.Err, ErrRedirectDisallowed) {
+		return urlErr.Err
+	}
+	sanitized := *urlErr
+	sanitized.URL = sanitizeRawURL(urlErr.URL)
+	return &sanitized
+}
+
+func sanitizeRawURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "<redacted-url>"
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	return parsed.String()
 }
 
 // Mode returns AuthModeApp.
@@ -207,7 +265,10 @@ func (p *AppAuthProvider) exchangeInstallationToken(ctx context.Context) (string
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("exchange installation token: %w", err)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return "", time.Time{}, fmt.Errorf("exchange installation token: %w", sanitizeHTTPClientError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

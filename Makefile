@@ -1,4 +1,4 @@
-.PHONY: all test lint arch-lint deadcode vuln semgrep mutation check-skills secretscan install-hooks db-up db-down check toolchain-check build-sandbox
+.PHONY: all test test-flake lint arch-lint deadcode vuln semgrep mutation check-skills check-docs secretscan install-hooks db-up db-down check toolchain-install toolchain-check build-sandbox
 
 SHELL := /usr/bin/env bash
 GO ?= go
@@ -7,14 +7,31 @@ SANDBOX_IMAGE ?= ghcr.io/your-org/factory-sandbox-go:local
 ARCH_LINT_CONFIG := .arch-lint.yml
 SEMGREP_RULES := .semgrep/rules.yml
 SKILLS_SYNC_SCRIPT := scripts/check-skills-sync.sh
+DOCS_CHECK_SCRIPT := scripts/check-docs-and-bounds.sh
+BOOTSTRAP_SCRIPT := scripts/bootstrap-toolchain.sh
 SECRETSCAN_PKG := ./tools/secretscan
 GITHOOKS_DIR := .githooks
+
+GO_ROOT := $(strip $(shell $(GO) env GOROOT 2>/dev/null))
+GO_BIN_DIR := $(strip $(shell $(GO) env GOBIN 2>/dev/null))
+ifeq ($(GO_BIN_DIR),)
+GO_BIN_DIR := $(strip $(shell $(GO) env GOPATH 2>/dev/null))/bin
+endif
+ifneq ($(GO_ROOT),)
+export PATH := $(GO_ROOT)/bin:$(GO_BIN_DIR):$(HOME)/.local/bin:$(PATH)
+else
+export PATH := $(GO_BIN_DIR):$(HOME)/.local/bin:$(PATH)
+endif
 
 all: check
 
 # Run unit and race-detector tests across the module.
 test:
 	$(GO) test -race -shuffle=on ./...
+
+# Run repeated shuffled race tests to surface flakes (matches CI test job).
+test-flake:
+	$(GO) test -race -shuffle=on -count=2 ./...
 
 # Run golangci-lint (includes depguard, forbidigo, gosec, errcheck, exhaustive, etc.).
 lint:
@@ -32,9 +49,9 @@ deadcode:
 vuln:
 	govulncheck ./...
 
-# Run offline Semgrep SAST rules with telemetry disabled.
+# Run offline Semgrep SAST rules with telemetry disabled and fail on findings.
 semgrep:
-	semgrep --config $(SEMGREP_RULES) --metrics=off .
+	semgrep --config $(SEMGREP_RULES) --metrics=off --error .
 
 # Run Tier-0 mutation testing (gremlins) when pkg/ contains Go sources.
 mutation:
@@ -47,6 +64,10 @@ mutation:
 # Verify skills/ and .agents/skills/ are synced copies (no symlinks).
 check-skills:
 	./$(SKILLS_SYNC_SCRIPT)
+
+# Verify relative markdown links, anchors, and living-doc hygiene across README.md and docs/.
+check-docs:
+	./$(DOCS_CHECK_SCRIPT)
 
 # Run repository secret scanner (powered by pkg/secretclassifier).
 secretscan:
@@ -70,16 +91,15 @@ build-sandbox:
 	$(DOCKER) build -f images/sandbox-go/Dockerfile -t $(SANDBOX_IMAGE) .
 
 # Full local verification suite.
-check: lint arch-lint deadcode vuln semgrep check-skills secretscan test
+check: lint arch-lint deadcode vuln semgrep check-skills check-docs secretscan test
 
-# Task 0.1 Toolchain Spike Status:
-#   - Target language: Go 1.27 (go.mod).
-#   - Sandbox status: Native Linux `go`, `docker`, and `make` are NOT installed in this WSL2 sandbox.
-#   - Host verification: Run `make toolchain-check` on the target Linux/WSL2 host to verify
-#     `go` 1.27, `docker compose`, `golangci-lint`, `go-arch-lint` (fallback: `depguard` + `forbidigo`
-#     per ADR-0001 if Go 1.27 syntax lags), `deadcode`, `govulncheck`, `gremlins`, and `semgrep`.
+# Idempotently install pinned local CI and mutation-testing binaries.
+toolchain-install:
+	./$(BOOTSTRAP_SCRIPT)
+
+# Verify local verification and mutation-testing binaries are available on PATH.
 toolchain-check:
-	@echo "=== Task 0.1 Toolchain Spike Check ==="
+	@echo "=== Local Verification Toolchain Check ==="
 	@for bin in $(GO) $(DOCKER) golangci-lint go-arch-lint deadcode govulncheck gremlins semgrep python3; do \
 		if command -v "$$bin" >/dev/null 2>&1; then \
 			echo "[OK] $$bin: $$(command -v "$$bin")"; \
@@ -88,4 +108,6 @@ toolchain-check:
 		fi; \
 	done
 	@if command -v $(GO) >/dev/null 2>&1; then $(GO) version; fi
+	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint --version; fi
+	@if command -v semgrep >/dev/null 2>&1; then echo "semgrep $$(semgrep --version)"; fi
 	@if command -v $(DOCKER) >/dev/null 2>&1; then $(DOCKER) compose version || true; fi

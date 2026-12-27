@@ -30,6 +30,8 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable/archive"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable/migrations"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory"
+	factoryreview "github.com/EdenExperiments/agentic-software-factory/internal/factory/review"
+	"github.com/EdenExperiments/agentic-software-factory/internal/factory/triage"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	forgefake "github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge/github"
@@ -425,19 +427,12 @@ func runLiveDaemon(
 	}
 	defer pools.close()
 
-	bootID, err := generateBootID()
-	if err != nil {
-		return err
-	}
-	opsDeps, err := initLiveOpsDeps(ctx, cfg, pools.ops, bootID, logger, classifier)
+	bootID, opsDeps, err := initLiveBootAndOps(ctx, cfg, pools.ops, logger, classifier)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = opsDeps.opsState.Close() }()
 
-	if _, err := opsDeps.slotLeaser.SweepStaleBootLeases(ctx, bootID); err != nil {
-		return fmt.Errorf("sweep stale boot leases: %w", err)
-	}
 	llmDeps, err := initLiveLLMDeps(ctx, cfg, opts.ConfigPath, opsDeps.budget, logger, classifier, getenv)
 	if err != nil {
 		return err
@@ -459,19 +454,11 @@ func runLiveDaemon(
 	}
 	servers, err := initLiveServers(cfg, getenv, opsDeps, stack, logger)
 	if err != nil {
-		_ = stack.riverHost.StopAndCancel(context.Background())
-		if stack.reviewStack != nil && stack.reviewStack.riverHost != nil {
-			_ = stack.reviewStack.riverHost.StopAndCancel(context.Background())
-		}
+		stopFactoryStackHosts(stack)
 		return err
 	}
 
-	var reviewHost *durable.RiverHost
-	reviewMode := "none"
-	if stack.reviewStack != nil {
-		reviewHost = stack.reviewStack.riverHost
-		reviewMode = stack.reviewStack.storeMode
-	}
+	reviewHost, reviewMode := liveReviewHostAndMode(stack)
 	logger.InfoContext(ctx, "factoryd live daemon started",
 		"boot_id", bootID,
 		"data_dir", dirs.root,
@@ -488,6 +475,47 @@ func runLiveDaemon(
 	return superviseLiveServers(ctx, servers.ops, servers.poller, servers.webhook, stack.riverHost, reviewHost, opsDeps.opsState, logger)
 }
 
+func initLiveBootAndOps(
+	ctx context.Context,
+	cfg config.DaemonConfig,
+	opsPool *pgxpool.Pool,
+	logger *slog.Logger,
+	classifier *secretclassifier.Classifier,
+) (string, *liveOpsDeps, error) {
+	bootID, err := generateBootID()
+	if err != nil {
+		return "", nil, err
+	}
+	opsDeps, err := initLiveOpsDeps(ctx, cfg, opsPool, bootID, logger, classifier)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := opsDeps.slotLeaser.SweepStaleBootLeases(ctx, bootID); err != nil {
+		_ = opsDeps.opsState.Close()
+		return "", nil, fmt.Errorf("sweep stale boot leases: %w", err)
+	}
+	return bootID, opsDeps, nil
+}
+
+func stopFactoryStackHosts(stack *liveFactoryStack) {
+	if stack == nil {
+		return
+	}
+	if stack.riverHost != nil {
+		_ = stack.riverHost.StopAndCancel(context.Background())
+	}
+	if stack.reviewStack != nil && stack.reviewStack.riverHost != nil {
+		_ = stack.reviewStack.riverHost.StopAndCancel(context.Background())
+	}
+}
+
+func liveReviewHostAndMode(stack *liveFactoryStack) (*durable.RiverHost, string) {
+	if stack == nil || stack.reviewStack == nil {
+		return nil, "none"
+	}
+	return stack.reviewStack.riverHost, stack.reviewStack.storeMode
+}
+
 func shutdownProxyGracefully(proxy *llmproxy.DualBridgeProxy) {
 	shutCtx, cancel := context.WithTimeout(context.Background(), defaultHTTPShutdownTO)
 	defer cancel()
@@ -499,6 +527,63 @@ type liveFactoryStack struct {
 	riverHost   *durable.RiverHost
 	svc         *factory.Service
 	reviewStack *reviewStack
+}
+
+type liveReviewAndTriageDeps struct {
+	reviewStack     *reviewStack
+	prePushReviewer *factoryreview.Coordinator
+	triageGate      *triage.Gate
+}
+
+func initLiveReviewAndTriageDeps(
+	cfg config.DaemonConfig,
+	pools *livePools,
+	opsDeps *liveOpsDeps,
+	llmDeps *liveLLMDeps,
+	ghClient *github.Client,
+	classifier *secretclassifier.Classifier,
+	logger *slog.Logger,
+) (*liveReviewAndTriageDeps, error) {
+	revStack, err := buildReviewServiceStack(reviewStackInput{
+		DaemonCfg:               cfg,
+		ReviewPool:              pools.review,
+		LLM:                     llmDeps.directClient,
+		Forge:                   ghClient,
+		Tracker:                 ghClient,
+		Budget:                  opsDeps.budget,
+		Redactor:                classifier,
+		Logger:                  logger,
+		UseCommitStatusFallback: strings.EqualFold(cfg.GitHub.AuthMode, string(github.AuthModePAT)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	prePushReviewer, err := buildPrePushReviewer(revStack.svc)
+	if err != nil {
+		return nil, err
+	}
+	triageGate, err := buildTriageGate(llmDeps.directClient)
+	if err != nil {
+		return nil, err
+	}
+	return &liveReviewAndTriageDeps{
+		reviewStack:     revStack,
+		prePushReviewer: prePushReviewer,
+		triageGate:      triageGate,
+	}, nil
+}
+
+func startLiveRiverHosts(ctx context.Context, factoryHost, reviewHost *durable.RiverHost) error {
+	if err := factoryHost.Start(ctx); err != nil {
+		return fmt.Errorf("start river host: %w", err)
+	}
+	if reviewHost != nil {
+		if err := reviewHost.Start(ctx); err != nil {
+			_ = factoryHost.StopAndCancel(context.Background())
+			return fmt.Errorf("start review river host: %w", err)
+		}
+	}
+	return nil
 }
 
 func initLiveFactoryStack(
@@ -522,25 +607,7 @@ func initLiveFactoryStack(
 	if err != nil {
 		return nil, fmt.Errorf("init artifact store: %w", err)
 	}
-	revStack, err := buildReviewServiceStack(reviewStackInput{
-		DaemonCfg:               cfg,
-		ReviewPool:              pools.review,
-		LLM:                     llmDeps.directClient,
-		Forge:                   ghClient,
-		Tracker:                 ghClient,
-		Budget:                  opsDeps.budget,
-		Redactor:                classifier,
-		Logger:                  logger,
-		UseCommitStatusFallback: strings.EqualFold(cfg.GitHub.AuthMode, string(github.AuthModePAT)),
-	})
-	if err != nil {
-		return nil, err
-	}
-	prePushReviewer, err := buildPrePushReviewer(revStack.svc)
-	if err != nil {
-		return nil, err
-	}
-	triageGate, err := buildTriageGate(llmDeps.directClient)
+	revDeps, err := initLiveReviewAndTriageDeps(cfg, pools, opsDeps, llmDeps, ghClient, classifier, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -602,9 +669,9 @@ func initLiveFactoryStack(
 		LLMTokenRegistry:  llmDeps.tokenReg,
 		LLMProxyWriterURL: ensureHTTPURL(cfg.LLMProxy.WriterListenAddr, llmproxy.DefaultWriterListenAddr),
 		LLMCompletion:     llmDeps.directClient,
-		ReviewPort:        revStack.svc,
-		PrePushReviewer:   prePushReviewer,
-		TriageGate:        triageGate,
+		ReviewPort:        revDeps.reviewStack.svc,
+		PrePushReviewer:   revDeps.prePushReviewer,
+		TriageGate:        revDeps.triageGate,
 		GoCacheManager:    rtDeps.cacheMgr,
 		DataDir:           dirs.root,
 		Logger:            logger,
@@ -614,16 +681,10 @@ func initLiveFactoryStack(
 	}
 	blockerWaker.SetService(svc)
 	workerBundle.episodeWorker.SetService(svc)
-	if err := riverHost.Start(ctx); err != nil {
-		return nil, fmt.Errorf("start river host: %w", err)
+	if err := startLiveRiverHosts(ctx, riverHost, revDeps.reviewStack.riverHost); err != nil {
+		return nil, err
 	}
-	if revStack.riverHost != nil {
-		if err := revStack.riverHost.Start(ctx); err != nil {
-			_ = riverHost.StopAndCancel(context.Background())
-			return nil, fmt.Errorf("start review river host: %w", err)
-		}
-	}
-	return &liveFactoryStack{ghClient: ghClient, riverHost: riverHost, svc: svc, reviewStack: revStack}, nil
+	return &liveFactoryStack{ghClient: ghClient, riverHost: riverHost, svc: svc, reviewStack: revDeps.reviewStack}, nil
 }
 
 type liveServers struct {
@@ -1129,21 +1190,44 @@ func superviseLiveServers(
 	var wg sync.WaitGroup
 	errCh := make(chan error, 3)
 
+	startSupervisedHTTPServers(runCtx, opsSrv, webhookSrv, &wg, errCh)
+
+	pollCtx, cancelPoller := context.WithCancel(runCtx)
+	var pollWG sync.WaitGroup
+	startSupervisedPoller(pollCtx, poller, &pollWG, errCh)
+
+	runErr := waitForShutdownSignal(ctx, errCh)
+
+	logger.Info("factoryd shutting down gracefully")
+	cancelPoller()
+	pollWG.Wait()
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+	defer drainCancel()
+
+	_ = opsState.SetState(drainCtx, core.DaemonStateDraining, "daemon shutdown")
+	shutdownOptionalWebhookServer(drainCtx, webhookSrv)
+	drainLiveRiverHost(drainCtx, reviewRiverHost, "review river host", logger, &runErr)
+	drainLiveRiverHost(drainCtx, riverHost, "river host", logger, &runErr)
+
+	cancel()
+	wg.Wait()
+	logger.Info("factoryd stopped cleanly")
+	return runErr
+}
+
+func startSupervisedHTTPServers(
+	runCtx context.Context,
+	opsSrv *ops.Server,
+	webhookSrv *http.Server,
+	wg *sync.WaitGroup,
+	errCh chan<- error,
+) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		if err := opsSrv.ListenAndServe(runCtx); err != nil {
 			errCh <- fmt.Errorf("ops server: %w", err)
-		}
-	}()
-
-	pollCtx, cancelPoller := context.WithCancel(runCtx)
-	var pollWG sync.WaitGroup
-	pollWG.Add(1)
-	go func() {
-		defer pollWG.Done()
-		if err := poller.Run(pollCtx); err != nil && !errors.Is(err, context.Canceled) {
-			errCh <- fmt.Errorf("ingress poller: %w", err)
 		}
 	}()
 
@@ -1156,45 +1240,57 @@ func superviseLiveServers(
 			}
 		}()
 	}
+}
 
-	var runErr error
+func startSupervisedPoller(
+	pollCtx context.Context,
+	poller *ingress.Poller,
+	pollWG *sync.WaitGroup,
+	errCh chan<- error,
+) {
+	pollWG.Add(1)
+	go func() {
+		defer pollWG.Done()
+		if err := poller.Run(pollCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errCh <- fmt.Errorf("ingress poller: %w", err)
+		}
+	}()
+}
+
+func waitForShutdownSignal(ctx context.Context, errCh <-chan error) error {
 	select {
 	case <-ctx.Done():
+		return nil
 	case err := <-errCh:
-		runErr = err
+		return err
 	}
+}
 
-	logger.Info("factoryd shutting down gracefully")
-	cancelPoller()
-	pollWG.Wait()
-
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
-	defer drainCancel()
-
-	_ = opsState.SetState(drainCtx, core.DaemonStateDraining, "daemon shutdown")
-	if webhookSrv != nil {
-		shutCtx, shutCancel := context.WithTimeout(drainCtx, defaultHTTPShutdownTO)
-		_ = webhookSrv.Shutdown(shutCtx)
-		shutCancel()
+func shutdownOptionalWebhookServer(drainCtx context.Context, webhookSrv *http.Server) {
+	if webhookSrv == nil {
+		return
 	}
-	if reviewRiverHost != nil {
-		if err := reviewRiverHost.StopAndDrain(drainCtx); err != nil {
-			logger.Warn("review river host drain error", "error", err)
-			if runErr == nil {
-				runErr = err
-			}
+	shutCtx, shutCancel := context.WithTimeout(drainCtx, defaultHTTPShutdownTO)
+	_ = webhookSrv.Shutdown(shutCtx)
+	shutCancel()
+}
+
+func drainLiveRiverHost(
+	drainCtx context.Context,
+	host *durable.RiverHost,
+	name string,
+	logger *slog.Logger,
+	runErr *error,
+) {
+	if host == nil {
+		return
+	}
+	if err := host.StopAndDrain(drainCtx); err != nil {
+		logger.Warn(name+" drain error", "error", err)
+		if *runErr == nil {
+			*runErr = err
 		}
 	}
-	if err := riverHost.StopAndDrain(drainCtx); err != nil {
-		logger.Warn("river host drain error", "error", err)
-		if runErr == nil {
-			runErr = err
-		}
-	}
-	cancel()
-	wg.Wait()
-	logger.Info("factoryd stopped cleanly")
-	return runErr
 }
 
 func budgetConfigFromDaemon(cfg config.DaemonConfig) ops.BudgetConfig {

@@ -171,6 +171,8 @@ func (s *CommitSigner) Validate() error {
 		return nil
 	}
 	switch s.mode {
+	case SigningModeOff:
+		return nil
 	case SigningModeSSH:
 		return validateSSHKeyFile(s.keyPath)
 	case SigningModeGPG:
@@ -194,6 +196,8 @@ func (s *CommitSigner) GitConfigArgs() []string {
 		return nil
 	}
 	switch s.mode {
+	case SigningModeOff:
+		return nil
 	case SigningModeSSH:
 		args := []string{
 			"-c", "commit.gpgsign=true",

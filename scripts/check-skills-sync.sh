@@ -11,6 +11,7 @@ REQUIRED_SKILLS=(
   "durable-workflow-safety"
   "github-api-resilience"
   "prompt-cache-and-eval-design"
+  "two-stage-cold-review"
 )
 
 if [[ ! -d "skills" || ! -d ".agents/skills" ]]; then

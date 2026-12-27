@@ -156,34 +156,12 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, err
 	}
 
-	defaultRepo := cfg.DefaultRepoConfig
-	if defaultRepo.Version == 0 {
-		defaultRepo = config.DefaultRepoConfig()
-	}
-
-	pusher := cfg.GitPusher
-	if pusher == nil {
-		if cfg.DryRun {
-			pusher = NewDryRunGitPusher(cfg.GitForge)
-		} else {
-			pusher = NewAskPassGitPusher(cfg.TokenProvider)
-		}
-	}
-
-	botLogin := strings.TrimSpace(cfg.BotLogin)
-	if botLogin == "" {
-		botLogin = defaultBotLogin
-	}
-
-	prePushReviewer := cfg.PrePushReviewer
-	if prePushReviewer == nil && cfg.ReviewPort != nil {
-		var rErr error
-		prePushReviewer, rErr = factoryreview.NewCoordinator(factoryreview.CoordinatorConfig{
-			Port: cfg.ReviewPort,
-		})
-		if rErr != nil {
-			return nil, fmt.Errorf("init pre-push reviewer: %w", rErr)
-		}
+	defaultRepo := resolveServiceDefaultRepoConfig(cfg.DefaultRepoConfig)
+	pusher := resolveServiceGitPusher(cfg)
+	botLogin := resolveServiceBotLogin(cfg.BotLogin)
+	prePushReviewer, err := resolveServicePrePushReviewer(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	svc := &Service{
@@ -226,6 +204,44 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		setter.setEpisodeHandler(svc.RunEpisode)
 	}
 	return svc, nil
+}
+
+func resolveServiceDefaultRepoConfig(cfg config.RepoConfig) config.RepoConfig {
+	if cfg.Version == 0 {
+		return config.DefaultRepoConfig()
+	}
+	return cfg
+}
+
+func resolveServiceGitPusher(cfg ServiceConfig) GitPusher {
+	if cfg.GitPusher != nil {
+		return cfg.GitPusher
+	}
+	if cfg.DryRun {
+		return NewDryRunGitPusher(cfg.GitForge)
+	}
+	return NewAskPassGitPusher(cfg.TokenProvider)
+}
+
+func resolveServiceBotLogin(raw string) string {
+	botLogin := strings.TrimSpace(raw)
+	if botLogin == "" {
+		return defaultBotLogin
+	}
+	return botLogin
+}
+
+func resolveServicePrePushReviewer(cfg ServiceConfig) (*factoryreview.Coordinator, error) {
+	if cfg.PrePushReviewer != nil || cfg.ReviewPort == nil {
+		return cfg.PrePushReviewer, nil
+	}
+	reviewer, err := factoryreview.NewCoordinator(factoryreview.CoordinatorConfig{
+		Port: cfg.ReviewPort,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init pre-push reviewer: %w", err)
+	}
+	return reviewer, nil
 }
 
 func validateRequiredServiceDeps(cfg ServiceConfig) error {

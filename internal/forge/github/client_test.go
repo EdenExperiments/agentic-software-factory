@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -349,5 +350,98 @@ func TestClient_DependabotCursorPagination(t *testing.T) {
 	}
 	if len(res.Items) != 2 {
 		t.Fatalf("expected 2 dependabot alerts, got %d", len(res.Items))
+	}
+}
+
+func TestClient_BlocksRedirectsAndPreventsAuthHeaderExfiltration(t *testing.T) {
+	t.Parallel()
+
+	clk := core.FixedClock{Time: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
+	var sinkHits atomic.Int32
+	sinkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sinkHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sinkSrv.Close()
+
+	cases := []struct {
+		name         string
+		statusCode   int
+		sameHost     bool
+		useGraphQL   bool
+		customClient bool
+	}{
+		{name: "rest_302_cross_host", statusCode: http.StatusFound},
+		{name: "rest_307_cross_host", statusCode: http.StatusTemporaryRedirect},
+		{name: "rest_301_same_host", statusCode: http.StatusMovedPermanently, sameHost: true},
+		{name: "graphql_308_cross_host", statusCode: http.StatusPermanentRedirect, useGraphQL: true},
+		{name: "rest_302_custom_client_cloned", statusCode: http.StatusFound, customClient: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sameHostHits atomic.Int32
+			var srvURL string
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/stolen" {
+					sameHostHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				target := sinkSrv.URL + "/capture?token=canary_redirect_query_secret#frag_canary_secret"
+				if tc.sameHost {
+					target = srvURL + "/stolen?token=canary_redirect_query_secret#frag_canary_secret"
+				}
+				http.Redirect(w, r, target, tc.statusCode)
+			}))
+			defer apiSrv.Close()
+			srvURL = apiSrv.URL
+
+			auth, err := NewPATAuthProvider(PATConfig{
+				PersonalAccessToken: strings.Join([]string{"pat", "redirect", "guard"}, "-"),
+				AllowPAT:            true,
+			})
+			if err != nil {
+				t.Fatalf("NewPATAuthProvider: %v", err)
+			}
+
+			var callerClient *http.Client
+			if tc.customClient {
+				callerClient = &http.Client{Timeout: 5 * time.Second}
+			}
+			client, err := NewClient(ClientConfig{
+				Auth:       auth,
+				BaseURL:    apiSrv.URL,
+				HTTPClient: callerClient,
+				Clock:      clk,
+				Throttler:  NewWriteThrottler(ThrottlerConfig{RatePerSecond: 100, Burst: 100, Clock: clk}),
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			if tc.customClient && callerClient.CheckRedirect != nil {
+				t.Fatal("NewClient must clone caller HTTPClient without mutating it")
+			}
+
+			repo := forge.RepoID{Owner: "org", Name: "app"}
+			if tc.useGraphQL {
+				_, err = client.ListBlockedBy(context.Background(), repo, []forge.BlockerRef{{Repo: repo, IssueNumber: 1}})
+			} else {
+				_, err = client.GetRepository(context.Background(), repo)
+			}
+			if !errors.Is(err, ErrRedirectDisallowed) {
+				t.Fatalf("expected ErrRedirectDisallowed, got %v", err)
+			}
+			if strings.Contains(err.Error(), "canary_redirect_query_secret") || strings.Contains(err.Error(), "frag_canary_secret") {
+				t.Fatalf("redirect error leaked Location query/fragment secret: %v", err)
+			}
+			if sameHostHits.Load() != 0 {
+				t.Fatalf("same-host redirect target received %d requests, want 0", sameHostHits.Load())
+			}
+		})
+	}
+
+	if sinkHits.Load() != 0 {
+		t.Fatalf("cross-host redirect sink received %d requests (Authorization header leak!), want 0", sinkHits.Load())
 	}
 }

@@ -154,16 +154,16 @@ flowchart TB
 
 - **Go 1.27** (`latest two supported releases` policy; toolchain compatibility verified in Task `0.1`) with local PostgreSQL via `docker-compose.yml`.
 - **`.golangci.yml` & `.arch-lint.yml`:** `depguard` (primary import policy), `go-arch-lint`, `forbidigo` (banning `time.Now`/`rand`/`os` in Tier 0), `gosec`, `errcheck`, `errorlint`, `exhaustive`, `bodyclose`, `unparam`, `gocyclo ≤ 12`.
-- **CI & local `Makefile`:** `golangci-lint`, `go-arch-lint`, official Go `deadcode`, `govulncheck`, `gremlins` scoped to **Tier-0 pure packages** (with `mutation_timeout`, `mutation_min_mutants`, and zero-Go-diff skip), offline pinned Semgrep OSS (`--metrics=off`), and GitHub CodeQL.
-- **Pre-commit secret scanning:** Powered by `pkg/secretclassifier`.
+- **CI & local `Makefile`:** Reproducible local bootstrap (`make toolchain-install`, `make toolchain-check`) for `golangci-lint`, `go-arch-lint`, official Go `deadcode`, `govulncheck`, `gremlins` scoped to **Tier-0 pure packages** (with `mutation_timeout`, `mutation_min_mutants`, and zero-Go-diff skip), and offline pinned Semgrep OSS (`--metrics=off`), plus `make check-docs` (relative doc links, in-place hygiene, optional PR diff bounds), `make test-flake` (`-race -shuffle=on -count=2`), and SHA-pinned GitHub Actions / CodeQL.
+- **Git hooks (`.githooks/`):** `make install-hooks` enables `pre-commit` secret scanning (powered by `pkg/secretclassifier`) and `pre-push` verification (`gofmt -l`, `check-skills`, `check-docs`, `secretscan`, `go vet`, and `go test -race -shuffle=on ./...`).
 
 ## 5. Portable Agent Skills (`skills/` + `.agents/skills/`)
 
-Authored in the open `SKILL.md` (`agentskills.io`) format with progressive disclosure and optional `applies_to_tiers` / `applies_to_lanes` frontmatter (filtered deterministically by `pkg/agentspecs` so rules never degrade mismatched model tiers). Security and consistency skills wire directly into the Reviewer's Security and Docs/ADR lenses:
+Authored in the open `SKILL.md` (`agentskills.io`) format (10 synced skills) with progressive disclosure and optional `applies_to_tiers` / `applies_to_lanes` frontmatter (filtered deterministically by `pkg/agentspecs` so rules never degrade mismatched model tiers). Security, review, and consistency skills wire directly into the Reviewer's lenses and `/swarm` verification:
 
 | Skill | Responsibility | Enforced By |
 | --- | --- | --- |
-| `docs-in-place-hygiene` | Revise architecture docs and ADRs in place; remove stale decisions rather than keeping superseded ADRs/history (retain historical data only for measuring improvements/eval baselines); forbid append-only clutter. | Reviewer Docs & ADR Freshness lens |
+| `docs-in-place-hygiene` | Revise architecture docs and ADRs in place; remove stale decisions rather than keeping superseded ADRs/history (retain historical data only for measuring improvements/eval baselines); forbid append-only clutter. | Reviewer Docs & ADR Freshness lens, `make check-docs` |
 | `challenge-adrs-and-rules` | Interrogate existing ADRs and rules whenever requirements shift; confirm alignment or revise/replace the ADR in place with trade-offs. | Planning & Architecture review |
 | `refactor-single-owner` | Designate one owning package per concern, move shared logic there, delete duplicates, and rewire all callers. | `deadcode`, `depguard`, Architecture lens |
 | `slice-single-concern-tasks` | Decompose capabilities into single-concern Tasks (`1 Task = 1 focused PR`) with `blocked by` links and verify commands. | Task contract validator |
@@ -172,3 +172,4 @@ Authored in the open `SKILL.md` (`agentskills.io`) format with progressive discl
 | `durable-workflow-safety` | Short execution-bounded River (`pgx/v5`) episodes, atomic `InsertTx`, `run_steps` checkpoints, `claim_epoch` CAS, leaf-step TTL semaphores, re-entrant `awaitCompletion`, `SupportsReattach`, kill-9 safety. | Durable runtime review & chaos tests |
 | `github-api-resilience` | 3-stream static-URL ETag/`304`, high-water `updated_at` pagination, write throttler, App vs. PAT fallback, `422` line fallback. | Forge & Ingress tests |
 | `prompt-cache-and-eval-design` | Static-prefix layout, Anthropic `cache_control`/OpenAI `prompt_cache_key`, cache-primer 5s fallback, untrusted fencing, `$0` grounding (`os.OpenRoot`), Red-to-Green, `TrajectoryWatchdog`, `reviewctl eval` non-regression, Writer Test-First + `factory-check` inner loop. | Golden tests & `reviewctl eval` |
+| `two-stage-cold-review` | Split every PR and `/swarm` verification into Stage 1 (`gate-verifier`: real `make check`, `make test-flake`, Tier-0 `make mutation`, wiring/canary smoke tests, PR diff bounds) and Stage 2 (`adversarial-reviewer`: cold diff/AC/ADR review hunting unwired code, security/fail-closed edge cases, tautological tests, and doc/ADR drift). | `make check`, `make test-flake`, `make check-docs`, `/swarm` review |

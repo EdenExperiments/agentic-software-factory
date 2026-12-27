@@ -232,28 +232,48 @@ func SelectLenses(input RiskInput, risk RiskScore) []Lens {
 
 	normFiles := normalizeFileList(input.FilesChanged)
 	isMediumOrHigher := risk.Tier.AtLeast(RiskTierMedium)
-	touchesSensitive := len(matchedSensitiveDirs(normFiles, input.SensitivePaths)) > 0
-	matchesConcern := anyConcernMatches(normFiles, input.Concerns)
-	isCrossPkg := input.CrossPackageDiff || isCrossPackage(normFiles)
-	isFix := strings.EqualFold(strings.TrimSpace(input.ChangeLabel), "change:fix")
 
 	lenses := []Lens{LensCorrectness}
-	if isMediumOrHigher || touchesSensitive || matchesConcern || input.SASTFindingsCount > 0 || input.CodeQualityFindingsCount > 0 {
+	if shouldEnableSecurityLens(input, normFiles, isMediumOrHigher) {
 		lenses = append(lenses, LensSecurity)
 	}
-	if isMediumOrHigher || isCrossPkg || len(input.UnlockedOutOfScopePaths) > 0 {
+	if shouldEnableArchitectureLens(input, normFiles, isMediumOrHigher) {
 		lenses = append(lenses, LensArchitecture)
 	}
-	if isFix || input.TestWeakeningFlag || isMediumOrHigher {
+	if shouldEnableTestIntegrityLens(input, isMediumOrHigher) {
 		lenses = append(lenses, LensTestIntegrity)
 	}
-	if input.ExportedAPIChanges || filesMatchAny(normFiles, docFreshnessPatterns) {
+	if shouldEnableDocsFreshnessLens(input, normFiles) {
 		lenses = append(lenses, LensDocsADRFreshness)
 	}
 	if touchesDependencyManifest(normFiles) {
 		lenses = append(lenses, LensDependencyRisk)
 	}
 	return lenses
+}
+
+func shouldEnableSecurityLens(input RiskInput, normFiles []string, isMediumOrHigher bool) bool {
+	return isMediumOrHigher ||
+		len(matchedSensitiveDirs(normFiles, input.SensitivePaths)) > 0 ||
+		anyConcernMatches(normFiles, input.Concerns) ||
+		input.SASTFindingsCount > 0 ||
+		input.CodeQualityFindingsCount > 0
+}
+
+func shouldEnableArchitectureLens(input RiskInput, normFiles []string, isMediumOrHigher bool) bool {
+	return isMediumOrHigher ||
+		input.CrossPackageDiff ||
+		isCrossPackage(normFiles) ||
+		len(input.UnlockedOutOfScopePaths) > 0
+}
+
+func shouldEnableTestIntegrityLens(input RiskInput, isMediumOrHigher bool) bool {
+	isFix := strings.EqualFold(strings.TrimSpace(input.ChangeLabel), "change:fix")
+	return isFix || input.TestWeakeningFlag || isMediumOrHigher
+}
+
+func shouldEnableDocsFreshnessLens(input RiskInput, normFiles []string) bool {
+	return input.ExportedAPIChanges || filesMatchAny(normFiles, docFreshnessPatterns)
 }
 
 func normalizeFileList(files []string) []string {

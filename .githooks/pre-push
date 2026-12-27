@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "[pre-push] Checking gofmt..."
+unformatted="$(gofmt -l .)"
+if [[ -n "$unformatted" ]]; then
+  echo "ERROR: The following Go files are not formatted with gofmt:" >&2
+  echo "$unformatted" >&2
+  exit 1
+fi
+
+echo "[pre-push] Checking skills sync..."
+./scripts/check-skills-sync.sh
+
+echo "[pre-push] Checking docs links & living-doc hygiene..."
+./scripts/check-docs-and-bounds.sh
+
+echo "[pre-push] Running repository secret scan..."
+go run ./tools/secretscan --all
+
+echo "[pre-push] Running go vet..."
+go vet ./...
+
+echo "[pre-push] Running unit & race tests..."
+go test -race -shuffle=on ./...
+
+echo "[pre-push] All pre-push checks passed."

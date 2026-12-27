@@ -286,8 +286,17 @@ func openingFence(rawLine string) (rune, int) {
 }
 
 func isClosingFence(rawLine string, fenceChar rune, minLen int) bool {
+	var b byte
+	switch fenceChar {
+	case '`':
+		b = '`'
+	case '~':
+		b = '~'
+	default:
+		return false
+	}
 	s := stripUpToThreeSpaces(rawLine)
-	count := countLeadingChar(s, byte(fenceChar))
+	count := countLeadingChar(s, b)
 	if count < minLen {
 		return false
 	}

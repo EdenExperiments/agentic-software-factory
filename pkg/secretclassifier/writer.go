@@ -141,21 +141,18 @@ func (w *RedactingWriter) drainSafe() error {
 }
 
 func (w *RedactingWriter) emitUpTo(safeLimit int) error {
-	findings := w.classifier.Scan(string(w.buf))
+	findings := w.classifier.scanSpans(string(w.buf))
+	safeLimit = clampSafeLimit(findings, safeLimit)
 	cursor := 0
 	for _, f := range findings {
 		if f.Start >= safeLimit {
 			break
 		}
-		if f.Start > cursor {
-			if err := writeAll(w.dst, w.buf[cursor:f.Start]); err != nil {
-				return err
-			}
-		}
-		if err := writeAll(w.dst, []byte("[REDACTED:"+f.Rule+"]")); err != nil {
+		var err error
+		cursor, err = w.emitFinding(f, cursor)
+		if err != nil {
 			return err
 		}
-		cursor = f.End
 	}
 	if cursor < safeLimit {
 		if err := writeAll(w.dst, w.buf[cursor:safeLimit]); err != nil {
@@ -167,6 +164,27 @@ func (w *RedactingWriter) emitUpTo(safeLimit int) error {
 	copy(w.buf, w.buf[cursor:])
 	w.buf = w.buf[:remaining]
 	return nil
+}
+
+func clampSafeLimit(findings []spanFinding, safeLimit int) int {
+	for i := len(findings) - 1; i >= 0; i-- {
+		if findings[i].End > safeLimit && findings[i].matchStart < safeLimit {
+			safeLimit = findings[i].matchStart
+		}
+	}
+	return safeLimit
+}
+
+func (w *RedactingWriter) emitFinding(f spanFinding, cursor int) (int, error) {
+	if f.Start > cursor {
+		if err := writeAll(w.dst, w.buf[cursor:f.Start]); err != nil {
+			return cursor, err
+		}
+	}
+	if err := writeAll(w.dst, []byte("[REDACTED:"+f.Rule+"]")); err != nil {
+		return cursor, err
+	}
+	return f.End, nil
 }
 
 func openPEMBlockIndex(buf []byte) (int, bool) {

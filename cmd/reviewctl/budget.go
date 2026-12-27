@@ -159,7 +159,7 @@ func (m *MemoryBudgetPort) Reserve(ctx context.Context, req core.BudgetReserveRe
 	return core.BudgetReserveResult{
 		ReservationID: id,
 		Allowed:       true,
-		RemainingUSD:  maxFloat(0, remaining-req.AmountUSD),
+		RemainingUSD:  clampNonNegative(remaining - req.AmountUSD),
 	}, nil
 }
 
@@ -271,27 +271,27 @@ func (m *MemoryBudgetPort) checkCapsLocked(req core.BudgetReserveRequest, now ti
 		rem := capVal - taskSpent
 		remaining = math.Min(remaining, rem)
 		if taskSpent+req.AmountUSD > capVal+epsilonUSD {
-			return false, fmt.Sprintf("task budget cap exceeded (spent=%.4f req=%.4f cap=%.4f)", taskSpent, req.AmountUSD, capVal), maxFloat(0, rem)
+			return false, fmt.Sprintf("task budget cap exceeded (spent=%.4f req=%.4f cap=%.4f)", taskSpent, req.AmountUSD, capVal), clampNonNegative(rem)
 		}
 	}
 	if capVal := effectiveCap(m.repoDailyCapUSD, req.RepoDailyCapUSD); capVal > 0 {
 		rem := capVal - repoSpent
 		remaining = math.Min(remaining, rem)
 		if repoSpent+req.AmountUSD > capVal+epsilonUSD {
-			return false, fmt.Sprintf("repo daily budget cap exceeded (spent=%.4f req=%.4f cap=%.4f)", repoSpent, req.AmountUSD, capVal), maxFloat(0, rem)
+			return false, fmt.Sprintf("repo daily budget cap exceeded (spent=%.4f req=%.4f cap=%.4f)", repoSpent, req.AmountUSD, capVal), clampNonNegative(rem)
 		}
 	}
 	if capVal := effectiveCap(m.globalDailyCapUSD, req.GlobalDailyCapUSD); capVal > 0 {
 		rem := capVal - globalSpent
 		remaining = math.Min(remaining, rem)
 		if globalSpent+req.AmountUSD > capVal+epsilonUSD {
-			return false, fmt.Sprintf("global daily budget cap exceeded (spent=%.4f req=%.4f cap=%.4f)", globalSpent, req.AmountUSD, capVal), maxFloat(0, rem)
+			return false, fmt.Sprintf("global daily budget cap exceeded (spent=%.4f req=%.4f cap=%.4f)", globalSpent, req.AmountUSD, capVal), clampNonNegative(rem)
 		}
 	}
 	if math.IsInf(remaining, 1) {
 		remaining = 0
 	}
-	return true, "", maxFloat(0, remaining)
+	return true, "", clampNonNegative(remaining)
 }
 
 func (m *MemoryBudgetPort) sumExposureLocked(req core.BudgetReserveRequest, now time.Time) (task, repo, global float64) {
@@ -339,11 +339,11 @@ func effectiveCap(configured, requested float64) float64 {
 	}
 }
 
-func maxFloat(a, b float64) float64 {
-	if b > a {
-		return b
+func clampNonNegative(v float64) float64 {
+	if v > 0 {
+		return v
 	}
-	return a
+	return 0
 }
 
 // Compile-time interface verification.

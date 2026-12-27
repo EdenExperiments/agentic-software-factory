@@ -81,10 +81,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		graphQLURL = baseURL + "/graphql"
 	}
 
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
-	}
+	httpClient := buildNoRedirectHTTPClient(cfg.HTTPClient)
 
 	clock := cfg.Clock
 	if clock == nil {
@@ -149,7 +146,10 @@ func (c *Client) doRequest(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("execute github request: %w", err)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, fmt.Errorf("execute github request: %w", sanitizeHTTPClientError(err))
 	}
 
 	c.recordRateLimitHint(resp)

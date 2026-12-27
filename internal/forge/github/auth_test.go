@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -297,5 +298,87 @@ func TestParseRSAPrivateKeyPEM(t *testing.T) {
 
 	if _, err := ParseRSAPrivateKeyPEM([]byte("not a pem")); err == nil {
 		t.Fatal("expected error on invalid PEM")
+	}
+}
+
+func TestAppAuthProvider_BlocksRedirectsAndPreventsJWTLeak(t *testing.T) {
+	t.Parallel()
+
+	key := generateTestRSAKey(t)
+	clk := core.FixedClock{Time: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
+
+	var sinkHits atomic.Int32
+	sinkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sinkHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sinkSrv.Close()
+
+	cases := []struct {
+		name         string
+		statusCode   int
+		sameHost     bool
+		customClient bool
+	}{
+		{name: "302_cross_host_default_client", statusCode: http.StatusFound, sameHost: false},
+		{name: "307_cross_host_default_client", statusCode: http.StatusTemporaryRedirect, sameHost: false},
+		{name: "308_same_host_default_client", statusCode: http.StatusPermanentRedirect, sameHost: true},
+		{name: "301_cross_host_custom_client", statusCode: http.StatusMovedPermanently, sameHost: false, customClient: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sameHostHits atomic.Int32
+			var srvURL string
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/stolen" {
+					sameHostHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				target := sinkSrv.URL + "/capture?token=canary_redirect_query_secret#frag_canary_secret"
+				if tc.sameHost {
+					target = srvURL + "/stolen?token=canary_redirect_query_secret#frag_canary_secret"
+				}
+				http.Redirect(w, r, target, tc.statusCode)
+			}))
+			defer apiSrv.Close()
+			srvURL = apiSrv.URL
+
+			var callerClient *http.Client
+			if tc.customClient {
+				callerClient = &http.Client{Timeout: 5 * time.Second}
+			}
+
+			provider, err := NewAppAuthProvider(AppAuthConfig{
+				AppID:          12345,
+				InstallationID: 67890,
+				PrivateKey:     key,
+				BaseURL:        apiSrv.URL,
+				HTTPClient:     callerClient,
+				Clock:          clk,
+			})
+			if err != nil {
+				t.Fatalf("NewAppAuthProvider: %v", err)
+			}
+			if tc.customClient && callerClient.CheckRedirect != nil {
+				t.Fatal("NewAppAuthProvider must clone caller HTTPClient without mutating it")
+			}
+
+			_, err = provider.Token(context.Background())
+			if !errors.Is(err, ErrRedirectDisallowed) {
+				t.Fatalf("expected ErrRedirectDisallowed, got %v", err)
+			}
+			if strings.Contains(err.Error(), "canary_redirect_query_secret") || strings.Contains(err.Error(), "frag_canary_secret") {
+				t.Fatalf("redirect error leaked Location query/fragment secret: %v", err)
+			}
+			if sameHostHits.Load() != 0 {
+				t.Fatalf("redirect target on same host received %d requests, want 0", sameHostHits.Load())
+			}
+		})
+	}
+
+	if sinkHits.Load() != 0 {
+		t.Fatalf("cross-host redirect sink received %d requests (JWT leak!), want 0", sinkHits.Load())
 	}
 }

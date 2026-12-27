@@ -127,7 +127,7 @@ func decodeStrictJSON(raw json.RawMessage, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		return fmt.Errorf("%w: %v", ErrMalformedResponse, err)
+		return fmt.Errorf("%w: %w", ErrMalformedResponse, err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {

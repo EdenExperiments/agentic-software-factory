@@ -110,13 +110,13 @@ type DispatchGateInput struct {
 
 // DispatchGateResult contains the outcome of EvaluateDispatchGate.
 type DispatchGateResult struct {
-	Allowed      bool
-	Blocked      bool
+	Allowed       bool
+	Blocked       bool
 	QueuedOverlap bool
-	FailedStep   int
-	Contract     *TaskContract
-	SnapshotHash string
-	RepoConfig   config.RepoConfig
+	FailedStep    int
+	Contract      *TaskContract
+	SnapshotHash  string
+	RepoConfig    config.RepoConfig
 }
 
 // EvaluateDispatchGate runs the ordered 10-step fail-closed dispatch gate from
