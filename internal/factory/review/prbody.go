@@ -338,11 +338,7 @@ func writeVerdictDetails(b *strings.Builder, v reviewengine.ReviewVerdict, round
 	fmt.Fprintf(b, "- **Rounds:** `%d` | **Same Family:** `%s` | **Lenses Run:** %s\n",
 		max(0, rounds), strconv.FormatBool(v.SameFamily), lensList)
 	if v.NonConverged {
-		rep := "none"
-		if len(v.RepeatedFingerprints) > 0 {
-			rep = strings.Join(v.RepeatedFingerprints, ", ")
-		}
-		fmt.Fprintf(b, "- **Convergence:** `NON_CONVERGED` (repeated: %s)\n", sanitizeCell(rep))
+		fmt.Fprintf(b, "- **Convergence:** `NON_CONVERGED` (repeated: %s)\n", formatRepeatedFingerprints(v.RepeatedFingerprints))
 	}
 	if len(v.Findings) == 0 {
 		b.WriteString("- **Findings:** none\n")
@@ -360,6 +356,19 @@ func writeVerdictDetails(b *strings.Builder, v reviewengine.ReviewVerdict, round
 			sanitizeCell(f.ID), sanitizeCell(string(f.FindingType)), sanitizeCell(string(f.Lens)),
 			sanitizeCell(string(f.Severity)), loc, sanitizeCell(f.Title), ac)
 	}
+}
+
+func formatRepeatedFingerprints(fps []string) string {
+	formatted := make([]string, 0, len(fps))
+	for _, fp := range fps {
+		if trimmed := sanitizeCell(fp); trimmed != "" {
+			formatted = append(formatted, "`"+trimmed+"`")
+		}
+	}
+	if len(formatted) == 0 {
+		return "none"
+	}
+	return strings.Join(formatted, ", ")
 }
 
 func writeCostBreakdown(b *strings.Builder, in PRBodyInput) {

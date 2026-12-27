@@ -12,6 +12,7 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 )
 
 func TestMemoryBudgetPort_CapEnforcement(t *testing.T) {
@@ -185,5 +186,49 @@ func TestEmbeddedProxy_LifecycleAndBudgetExhaustion(t *testing.T) {
 	_ = resp2.Body.Close()
 	if resp2.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 Forbidden when in-memory budget is exhausted, got %d", resp2.StatusCode)
+	}
+}
+
+func assertModelPricing(t *testing.T, pricing map[string]config.ModelPricing, model string, want config.ModelPricing) {
+	t.Helper()
+	got, ok := pricing[model]
+	if !ok {
+		t.Fatalf("missing pricing for %s", model)
+	}
+	if got != want {
+		t.Fatalf("pricing[%q] = %+v, want %+v", model, got, want)
+	}
+}
+
+func TestDefaultModelAliasesAndPricing(t *testing.T) {
+	t.Parallel()
+	aliases := DefaultModelAliases()
+	pricing := DefaultModelPricing()
+
+	if got := aliases["critic_alt"]; got != "openai/gpt-5.2" {
+		t.Fatalf("critic_alt alias = %q, want %q", got, "openai/gpt-5.2")
+	}
+	if got := aliases["gemini_fast"]; got != "google/gemini-2.5-flash" {
+		t.Fatalf("gemini_fast alias = %q, want %q", got, "google/gemini-2.5-flash")
+	}
+	if _, legacyExists := pricing["openai/gpt-5"]; legacyExists {
+		t.Fatal("legacy openai/gpt-5 pricing key should be replaced by openai/gpt-5.2")
+	}
+
+	assertModelPricing(t, pricing, "openai/gpt-5.2", config.ModelPricing{
+		Input: 2.5, Output: 10.0, CacheRead: 0.625, CacheWrite: 0.0,
+	})
+	assertModelPricing(t, pricing, "google/gemini-2.5-flash", config.ModelPricing{
+		Input: 0.15, Output: 0.60, CacheRead: 0.0375, CacheWrite: 0.0,
+	})
+
+	tbl, err := metering.NewPricingTable(pricing)
+	if err != nil {
+		t.Fatalf("NewPricingTable(DefaultModelPricing()): %v", err)
+	}
+	for alias, model := range aliases {
+		if _, ok := tbl.Lookup(model); !ok {
+			t.Errorf("alias %q -> %q missing from DefaultModelPricing()", alias, model)
+		}
 	}
 }

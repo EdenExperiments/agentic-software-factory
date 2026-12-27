@@ -111,7 +111,7 @@ func TestReviewPublisher_CheckRunInlineAndIdempotentMarker(t *testing.T) {
 		Tracker: ff,
 	})
 
-	fakeSecret := "ghp_123456789012345678901234567890123456"
+	fakeSecret := "ghp_" + strings.Repeat("a", 36)
 	verdict := reviewengine.ReviewVerdict{
 		SchemaVersion:   reviewengine.SchemaVersion,
 		IdempotencyKey:  reviewengine.PathAIdempotencyKey(repo.String(), int(pr.Number), pr.HeadSHA),

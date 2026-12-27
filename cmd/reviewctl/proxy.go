@@ -45,21 +45,23 @@ type EmbeddedProxy struct {
 // common model aliases so ephemeral CLI metering works without an external file.
 func DefaultModelPricing() map[string]config.ModelPricing {
 	return map[string]config.ModelPricing{
+		"anthropic/claude-opus-4-6":   {Input: 15.0, Output: 75.0, CacheRead: 1.5, CacheWrite: 18.75},
 		"anthropic/claude-sonnet-4-6": {Input: 3.0, Output: 15.0, CacheRead: 0.3, CacheWrite: 3.75},
 		"anthropic/claude-haiku-4-5":  {Input: 0.8, Output: 4.0, CacheRead: 0.08, CacheWrite: 1.0},
-		"anthropic/claude-opus-4-6":   {Input: 15.0, Output: 75.0, CacheRead: 1.5, CacheWrite: 18.75},
-		"openai/gpt-5":                {Input: 2.5, Output: 10.0, CacheRead: 0.25, CacheWrite: 0},
-		"google/gemini-2.5-pro":       {Input: 1.25, Output: 10.0, CacheRead: 0.31, CacheWrite: 0},
+		"openai/gpt-5.2":              {Input: 2.5, Output: 10.0, CacheRead: 0.625, CacheWrite: 0.0},
+		"google/gemini-2.5-flash":     {Input: 0.15, Output: 0.60, CacheRead: 0.0375, CacheWrite: 0.0},
+		"google/gemini-2.5-pro":       {Input: 1.25, Output: 10.0, CacheRead: 0.3125, CacheWrite: 0.0},
 	}
 }
 
 // DefaultModelAliases returns default model alias mappings for stateless CLI runs.
 func DefaultModelAliases() map[string]string {
 	return map[string]string{
-		"fast":       "anthropic/claude-haiku-4-5",
-		"standard":   "anthropic/claude-sonnet-4-6",
-		"frontier":   "anthropic/claude-opus-4-6",
-		"critic_alt": "openai/gpt-5",
+		"frontier":    "anthropic/claude-opus-4-6",
+		"standard":    "anthropic/claude-sonnet-4-6",
+		"fast":        "anthropic/claude-haiku-4-5",
+		"critic_alt":  "openai/gpt-5.2",
+		"gemini_fast": "google/gemini-2.5-flash",
 	}
 }
 

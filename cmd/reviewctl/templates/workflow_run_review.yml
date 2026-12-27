@@ -11,7 +11,7 @@
 #      artifact download or untrusted metadata verification).
 #   6. All file reads on `head_sha` inside `reviewctl` use `os.OpenRoot` / `git cat-file`.
 #
-# Before enabling: replace every placeholder action ref with a verified 40-char commit SHA.
+# All third-party GitHub Actions below are pinned to verified 40-char commit SHAs.
 
 name: Factory Stateless PR Review
 
@@ -41,7 +41,7 @@ jobs:
     steps:
       # Check out ONLY the trusted default branch (never the PR head ref).
       - name: Checkout trusted default branch config and skills
-        uses: actions/checkout@0000000000000000000000000000000000000000 # TODO: pin 40-char SHA for actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -53,7 +53,7 @@ jobs:
       # Download untrusted metadata artifact emitted by the CI workflow run.
       # No LLM secrets are present in this step.
       - name: Download PR metadata artifact
-        uses: actions/download-artifact@0000000000000000000000000000000000000000 # TODO: pin 40-char SHA for actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pr-metadata
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -96,12 +96,23 @@ jobs:
             -H "Accept: application/vnd.github.v3.diff" \
             "repos/${REPO}/pulls/${PR_NUMBER}" > /tmp/pr.diff
 
-      # Set up Go toolchain to run stateless reviewctl (zero DB / zero Docker).
+      # Set up Go toolchain to install and run stateless reviewctl (zero DB / zero Docker).
       - name: Set up Go
-        uses: actions/setup-go@0000000000000000000000000000000000000000 # TODO: pin 40-char SHA for actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.27.5"
           cache: false
+
+      # Install stateless reviewctl binary into /tmp/bin (no LLM secrets present).
+      # Pin REVIEWCTL_VERSION to an immutable release tag or commit SHA in production.
+      - name: Install reviewctl
+        env:
+          GOBIN: /tmp/bin
+          REVIEWCTL_VERSION: "latest"
+        run: |
+          set -euo pipefail
+          mkdir -p "${GOBIN}"
+          go install "github.com/EdenExperiments/agentic-software-factory/cmd/reviewctl@${REVIEWCTL_VERSION}"
 
       # Run zero-DB reviewctl with ephemeral embedded llmproxy and USD cap.
       # LLM provider key is scoped exclusively to this step.
@@ -113,7 +124,7 @@ jobs:
           HEAD_SHA: ${{ steps.verify_pr.outputs.head_sha }}
         run: |
           set -euo pipefail
-          go run ./cmd/reviewctl review \
+          /tmp/bin/reviewctl review \
             --repo "${REPO}" \
             --pr "${PR_NUMBER}" \
             --head "${HEAD_SHA}" \
@@ -124,7 +135,7 @@ jobs:
             --out /tmp/verdict.json
 
       - name: Upload review verdict artifact
-        uses: actions/upload-artifact@0000000000000000000000000000000000000000 # TODO: pin 40-char SHA for actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: factory-review-verdict
           path: /tmp/verdict.json

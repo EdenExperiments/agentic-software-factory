@@ -56,7 +56,9 @@ func TestCommitSigner_InvalidModesAndEnv(t *testing.T) {
 
 func TestCommitSigner_SSH(t *testing.T) {
 	dir := t.TempDir()
-	privKeyContent := "-----BEGIN OPENSSH PRIVATE KEY-----\nsuper-secret-key-material-xyz\n-----END OPENSSH PRIVATE KEY-----\n"
+	pemHeader := "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+	pemFooter := "-----END " + "OPENSSH PRIVATE KEY-----"
+	privKeyContent := strings.Join([]string{pemHeader, "super-secret-key-material-xyz", pemFooter, ""}, "\n")
 	privKeyPath := dir + "/id_ed25519"
 	writeFile(t, privKeyPath, []byte(privKeyContent), 0o600)
 

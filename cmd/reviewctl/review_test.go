@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/reviewengine"
 )
 
@@ -68,7 +69,16 @@ func TestReviewCmd_MarkdownAndGitRange(t *testing.T) {
 	dir := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd := exec.CommandContext(
+			t.Context(),
+			"git",
+			"-c", "core.hooksPath=/dev/null",
+			"-c", "core.symlinks=false",
+			"-c", "core.fsmonitor=false",
+		)
+		cmd.Args = append(cmd.Args, "-C", dir)
+		cmd.Args = append(cmd.Args, args...)
+		cmd.Env = agentruntime.HardenedGitEnv()
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v (%s)", args, err, string(out))
 		}

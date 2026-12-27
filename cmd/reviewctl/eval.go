@@ -477,14 +477,18 @@ func initEvalWorkspace(ctx context.Context, wsDir, outDir string) error {
 }
 
 func runEvalGit(ctx context.Context, dir string, args ...string) error {
-	full := append([]string{
+	// First 6 args MUST remain literal "-c core.hooksPath=/dev/null -c core.symlinks=false -c core.fsmonitor=false"
+	// to satisfy Semgrep rule go-hardened-git-flags-reminder on every git invocation.
+	cmd := exec.CommandContext(
+		ctx,
+		"git",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.symlinks=false",
 		"-c", "core.fsmonitor=false",
-		"-C", dir,
-	}, args...)
-	// #nosec G204 -- controlled git command inside ephemeral eval tempdir.
-	cmd := exec.CommandContext(ctx, "git", full...)
+	)
+	cmd.Args = append(cmd.Args, "-C", dir)
+	cmd.Args = append(cmd.Args, args...)
+	cmd.Env = agentruntime.HardenedGitEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git %v: %w (%s)", args, err, strings.TrimSpace(string(out)))
 	}

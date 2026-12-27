@@ -3,14 +3,19 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/riverqueue/river"
 
 	agentfake "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/fake"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory"
+	"github.com/EdenExperiments/agentic-software-factory/internal/factory/sweeps"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	forgefake "github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
 	"github.com/EdenExperiments/agentic-software-factory/internal/ops"
@@ -19,6 +24,16 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/pkg/reviewengine"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
+
+func testDaemonConfig(t *testing.T) config.DaemonConfig {
+	t.Helper()
+	cfg, err := config.ParseDaemonConfig([]byte(validDoctorConfigYAML))
+	if err != nil {
+		t.Fatalf("ParseDaemonConfig(validDoctorConfigYAML): %v", err)
+	}
+	cfg.DataDir = t.TempDir()
+	return cfg
+}
 
 type stubLLMCompletion struct{}
 
@@ -32,8 +47,7 @@ func (stubLLMCompletion) CompleteJSON(_ context.Context, _ core.LLMCompletionReq
 func TestSlice3CompositionRootWiring(t *testing.T) {
 	t.Parallel()
 
-	cfg := config.DefaultDaemonConfig()
-	cfg.DataDir = t.TempDir()
+	cfg := testDaemonConfig(t)
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	classifier := secretclassifier.New()
 	opsState, budget, _, err := initDryRunOpsStores(cfg, logger, classifier)
@@ -103,6 +117,7 @@ func TestSlice3CompositionRootWiring(t *testing.T) {
 		GitForge:      ff,
 		WorkTracker:   ff,
 		FactorySvc:    svc,
+		CommitSigning: cfg.GitHub.CommitSigning,
 	})
 	if err != nil {
 		t.Fatalf("buildSweepsSuite: %v", err)
@@ -126,7 +141,7 @@ func TestSlice3CompositionRootWiring(t *testing.T) {
 func TestIngressBuildersKeepCommandSinkNilForFactoryService(t *testing.T) {
 	t.Parallel()
 
-	cfg := config.DefaultDaemonConfig()
+	cfg := testDaemonConfig(t)
 	cfg.GitHub.Webhook.Enabled = true
 	cfg.GitHub.Webhook.SecretEnv = "WEBHOOK_SECRET"
 	cfg.GitHub.Webhook.ListenAddr = "127.0.0.1:0"
@@ -160,12 +175,108 @@ func TestIngressBuildersKeepCommandSinkNilForFactoryService(t *testing.T) {
 		t.Fatal(err)
 	}
 	opsDeps := &liveOpsDeps{}
-	poller, err := buildIngressPoller(cfg, nil, opsDeps, svc, logger)
+	if _, err := buildIngressPoller(cfg, nil, opsDeps, svc, logger); err == nil {
+		t.Fatal("expected buildIngressPoller to reject nil ForgePollerClient")
+	}
+	poller, err := buildIngressPoller(cfg, ff, opsDeps, svc, logger)
 	if err != nil || poller == nil {
 		t.Fatalf("buildIngressPoller: err=%v", err)
 	}
 	whSrv, err := buildOptionalWebhookServer(cfg, getenv, opsDeps, svc)
 	if err != nil || whSrv == nil {
 		t.Fatalf("buildOptionalWebhookServer: err=%v", err)
+	}
+}
+
+func TestBuildCommitSignerWiring(t *testing.T) {
+	t.Parallel()
+
+	t.Run("disabled returns off signer", testCommitSignerDisabled)
+	t.Run("enabled ssh with valid public key", testCommitSignerSSH)
+	t.Run("enabled gpg with homedir and env key id", testCommitSignerGPG)
+	t.Run("fail closed on invalid configs and propagate through buildSweepsSuite", testCommitSignerFailClosed)
+}
+
+func assertCommitSignerState(t *testing.T, cs *sweeps.CommitSigner, wantMode string, wantEnabled bool) {
+	t.Helper()
+	gotMode := string(cs.Mode())
+	if cs.Enabled() != wantEnabled || gotMode != wantMode {
+		t.Fatalf("got mode=%s enabled=%v, want mode=%s enabled=%v", gotMode, cs.Enabled(), wantMode, wantEnabled)
+	}
+}
+
+func testCommitSignerDisabled(t *testing.T) {
+	cs, err := buildCommitSigner(config.CommitSigningConfig{Enabled: false, Format: "ssh"}, nil)
+	if err != nil {
+		t.Fatalf("buildCommitSigner disabled: %v", err)
+	}
+	assertCommitSignerState(t, cs, "off", false)
+}
+
+func testCommitSignerSSH(t *testing.T) {
+	keyPath := filepath.Join(t.TempDir(), "signing_key.pub")
+	if err := os.WriteFile(keyPath, []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForUnitTest factory-bot@test\n"), 0o600); err != nil {
+		t.Fatalf("write ssh pub key: %v", err)
+	}
+	cs, err := buildCommitSigner(config.CommitSigningConfig{
+		Enabled: true,
+		Format:  "ssh",
+		KeyPath: keyPath,
+	}, nil)
+	if err != nil {
+		t.Fatalf("buildCommitSigner ssh: %v", err)
+	}
+	assertCommitSignerState(t, cs, "ssh", true)
+	if !slices.Contains(cs.GitConfigArgs(), "gpg.format=ssh") {
+		t.Fatalf("expected gpg.format=ssh in args: %v", cs.GitConfigArgs())
+	}
+}
+
+func testCommitSignerGPG(t *testing.T) {
+	gpgHome := filepath.Join(t.TempDir(), "gnupg")
+	if err := os.Mkdir(gpgHome, 0o700); err != nil {
+		t.Fatalf("mkdir gnupg: %v", err)
+	}
+	getenv := func(k string) string {
+		if k == defaultGPGKeyIDEnv {
+			return "0123456789ABCDEF"
+		}
+		return ""
+	}
+	cs, err := buildCommitSigner(config.CommitSigningConfig{
+		Enabled: true,
+		Format:  "gpg",
+		KeyPath: gpgHome,
+	}, getenv)
+	if err != nil {
+		t.Fatalf("buildCommitSigner gpg: %v", err)
+	}
+	assertCommitSignerState(t, cs, "gpg", true)
+	if !slices.Contains(cs.GitEnv(), "GNUPGHOME="+gpgHome) {
+		t.Fatalf("expected GNUPGHOME in env: %v", cs.GitEnv())
+	}
+}
+
+func testCommitSignerFailClosed(t *testing.T) {
+	cases := []config.CommitSigningConfig{
+		{Enabled: true, Format: "", KeyPath: ""},
+		{Enabled: true, Format: "x509", KeyPath: "/tmp/nonexistent"},
+		{Enabled: true, Format: "ssh", KeyPath: ""},
+		{Enabled: true, Format: "gpg", KeyPath: ""},
+	}
+	for _, tc := range cases {
+		if _, err := buildCommitSigner(tc, nil); !errors.Is(err, sweeps.ErrInvalidSigningConfig) {
+			t.Fatalf("buildCommitSigner(%+v): got err=%v, want ErrInvalidSigningConfig", tc, err)
+		}
+	}
+
+	backend := factory.NewMemoryBackend(factory.MemoryBackendConfig{})
+	_, err := buildSweepsSuite(sweepsStackInput{
+		BootID:        "boot-test",
+		Backend:       backend,
+		CommitSigning: config.CommitSigningConfig{Enabled: true, Format: "ssh", KeyPath: ""},
+	})
+	if !errors.Is(err, sweeps.ErrInvalidSigningConfig) {
+		t.Fatalf("buildSweepsSuite invalid commit signing: got %v, want ErrInvalidSigningConfig", err)
 	}
 }

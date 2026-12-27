@@ -371,12 +371,12 @@ func TestOpsServerErrorPaths(t *testing.T) {
 	defer ts.Close()
 	client := ts.Client()
 
-	badJSONCode, _, _ := mustRequest(t, client, http.MethodPost, ts.URL+"/api/ops/pause", "", "", strings.NewReader("{bad"))
+	badJSONCode, _, _ := mustRequest(t, client, http.MethodPost, ts.URL+"/api/ops/pause", "Bearer "+srv.MutationToken(), "", strings.NewReader("{bad"))
 	if badJSONCode != http.StatusBadRequest {
 		t.Fatalf("bad JSON status = %d, want 400", badJSONCode)
 	}
 
-	drainErrCode, _, drainErrBody := mustRequest(t, client, http.MethodPost, ts.URL+"/api/ops/drain", "", "", nil)
+	drainErrCode, _, drainErrBody := mustRequest(t, client, http.MethodPost, ts.URL+"/api/ops/drain", "Bearer "+srv.MutationToken(), "", nil)
 	if drainErrCode != http.StatusGatewayTimeout || !strings.Contains(drainErrBody, `"drained":false`) {
 		t.Fatalf("drain timeout response = (%d, %s)", drainErrCode, drainErrBody)
 	}
@@ -402,6 +402,215 @@ func TestOpsServerErrorPaths(t *testing.T) {
 	if statusCode != http.StatusInternalServerError {
 		t.Fatalf("broken ops status = %d, want 500", statusCode)
 	}
+}
+
+func TestOpsServerLoopbackDefaultMutationAuth(t *testing.T) {
+	t.Parallel()
+
+	stateStore, err := ops.NewMemoryOpsStateStore(ops.OpsStateConfig{})
+	if err != nil {
+		t.Fatalf("NewMemoryOpsStateStore: %v", err)
+	}
+	srvA := mustNewLoopbackOpsServer(t, ops.ServerConfig{ListenAddr: "127.0.0.1:0", OpsState: stateStore})
+	srvB := mustNewLoopbackOpsServer(t, ops.ServerConfig{ListenAddr: "127.0.0.1:0", OpsState: stateStore})
+
+	credA := srvA.MutationToken()
+	credB := srvB.MutationToken()
+	if len(credA) < 32 || len(credB) < 32 || credA == credB {
+		t.Fatalf("expected distinct strong ephemeral credentials, got lens %d and %d", len(credA), len(credB))
+	}
+
+	ts := httptest.NewServer(srvA.Handler())
+	defer ts.Close()
+	assertLoopbackReadEndpointsOpen(t, ts.Client(), ts.URL)
+	assertLoopbackMutationAuthRequired(t, ts.Client(), ts.URL, credA)
+}
+
+func mustNewLoopbackOpsServer(t *testing.T, cfg ops.ServerConfig) *ops.Server {
+	t.Helper()
+	srv, err := ops.NewServer(cfg)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	return srv
+}
+
+func assertLoopbackReadEndpointsOpen(t *testing.T, client *http.Client, baseURL string) {
+	t.Helper()
+	for _, readPath := range []string{"/api/health", "/metrics", "/api/ops/status"} {
+		code, _, body := mustRequest(t, client, http.MethodGet, baseURL+readPath, "", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s = (%d, %s), want 200", readPath, code, body)
+		}
+	}
+}
+
+func assertLoopbackMutationAuthRequired(t *testing.T, client *http.Client, baseURL, cred string) {
+	t.Helper()
+	for _, mutPath := range []string{"/api/ops/pause", "/api/ops/drain", "/api/ops/resume"} {
+		if code, _, _ := mustRequest(t, client, http.MethodPost, baseURL+mutPath, "", "", nil); code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated loopback POST %s = %d, want 401", mutPath, code)
+		}
+		if badCode, _, _ := mustRequest(t, client, http.MethodPost, baseURL+mutPath, "Bearer "+localDevCred("wrong"), "", nil); badCode != http.StatusUnauthorized {
+			t.Fatalf("wrong-cred loopback POST %s = %d, want 401", mutPath, badCode)
+		}
+	}
+	assertOpsPostContains(t, client, baseURL+"/api/ops/pause", cred, "", "", `"paused"`)
+	assertOpsPostContains(t, client, baseURL+"/api/ops/resume", cred, "", "", `"running"`)
+}
+
+func TestOpsServerHostDNSRebindingProtection(t *testing.T) {
+	t.Parallel()
+
+	stateStore, err := ops.NewMemoryOpsStateStore(ops.OpsStateConfig{})
+	if err != nil {
+		t.Fatalf("NewMemoryOpsStateStore: %v", err)
+	}
+	if _, err := ops.NewServer(ops.ServerConfig{OpsState: stateStore, AllowedHosts: []string{"http://bad-host"}}); err == nil {
+		t.Fatal("expected error for malformed AllowedHosts entry")
+	}
+
+	srv := mustNewLoopbackOpsServer(t, ops.ServerConfig{
+		ListenAddr:   "127.0.0.1:0",
+		OpsState:     stateStore,
+		AllowedHosts: []string{"ops.internal", "ops-strict.internal:8443"},
+	})
+	authHeader := "Bearer " + srv.MutationToken()
+
+	assertAllowedHosts(t, srv.Handler(), authHeader)
+	assertRejectedHosts(t, srv.Handler(), authHeader)
+}
+
+func assertAllowedHosts(t *testing.T, handler http.Handler, authHeader string) {
+	t.Helper()
+	allowedHosts := []string{
+		"127.0.0.1", "127.0.0.1:8080", "localhost", "localhost:8080", "LOCALHOST:8080",
+		"[::1]", "[::1]:8080", "ops.internal", "ops.internal:9090", "ops-strict.internal:8443",
+	}
+	for _, host := range allowedHosts {
+		if rec := execHandlerRequest(handler, http.MethodGet, "/api/health", host, "", ""); rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/health Host=%q = (%d, %s), want 200", host, rec.Code, rec.Body.String())
+		}
+		if rec := execHandlerRequest(handler, http.MethodPost, "/api/ops/pause", host, "", authHeader); rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/ops/pause Host=%q = (%d, %s), want 200", host, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func assertRejectedHosts(t *testing.T, handler http.Handler, authHeader string) {
+	t.Helper()
+	rejectedHosts := []string{
+		"", "evil.example", "evil.example:8080", "localhost.evil.example", "127.0.0.1.evil.example",
+		"169.254.169.254", "10.0.0.5:8080", "ops-strict.internal:9999", "127.0.0.1:notaport",
+		"127.0.0.1:99999", "evil.example/path",
+	}
+	endpoints := []struct{ method, path, auth string }{
+		{http.MethodGet, "/api/health", ""},
+		{http.MethodGet, "/metrics", ""},
+		{http.MethodPost, "/api/ops/pause", authHeader},
+	}
+	for _, host := range rejectedHosts {
+		for _, ep := range endpoints {
+			if rec := execHandlerRequest(handler, ep.method, ep.path, host, "", ep.auth); rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s Host=%q = (%d, %s), want 403", ep.method, ep.path, host, rec.Code, rec.Body.String())
+			}
+		}
+	}
+}
+
+func TestOpsServerOriginCSRFProtection(t *testing.T) {
+	t.Parallel()
+
+	stateStore, err := ops.NewMemoryOpsStateStore(ops.OpsStateConfig{})
+	if err != nil {
+		t.Fatalf("NewMemoryOpsStateStore: %v", err)
+	}
+	if _, err := ops.NewServer(ops.ServerConfig{OpsState: stateStore, AllowedOrigins: []string{"ftp://invalid.example"}}); err == nil {
+		t.Fatal("expected error for malformed AllowedOrigins entry")
+	}
+
+	srv := mustNewLoopbackOpsServer(t, ops.ServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		OpsState:       stateStore,
+		AllowedOrigins: []string{"https://ops-ui.internal"},
+	})
+	authHeader := "Bearer " + srv.MutationToken()
+
+	assertAllowedOrigins(t, srv.Handler(), authHeader)
+	assertRejectedOrigins(t, srv.Handler(), authHeader)
+	assertDuplicateOriginRejected(t, srv.Handler(), authHeader)
+}
+
+func assertAllowedOrigins(t *testing.T, handler http.Handler, authHeader string) {
+	t.Helper()
+	cases := []struct{ host, origin string }{
+		{"127.0.0.1:8080", ""},
+		{"127.0.0.1:8080", "http://127.0.0.1:8080"},
+		{"localhost:8080", "http://localhost:8080"},
+		{"localhost", "http://localhost"},
+		{"localhost", "http://localhost:80"},
+		{"[::1]:8080", "http://[::1]:8080"},
+		{"127.0.0.1:8080", "https://ops-ui.internal"},
+		{"127.0.0.1:8080", "https://ops-ui.internal:443"},
+	}
+	for _, tc := range cases {
+		if rec := execHandlerRequest(handler, http.MethodPost, "/api/ops/pause", tc.host, tc.origin, authHeader); rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/ops/pause Host=%q Origin=%q = (%d, %s), want 200", tc.host, tc.origin, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func assertRejectedOrigins(t *testing.T, handler http.Handler, authHeader string) {
+	t.Helper()
+	cases := []struct{ host, origin string }{
+		{"127.0.0.1:8080", "https://evil.example"},
+		{"127.0.0.1:8080", "http://evil.example:8080"},
+		{"127.0.0.1:8080", "null"},
+		{"127.0.0.1:8080", "http://127.0.0.1:3000"},
+		{"127.0.0.1:8080", "http://localhost:8080"},
+		{"127.0.0.1:8080", "http://ops-ui.internal"},
+		{"127.0.0.1:8080", "http://127.0.0.1:8080/extra-path"},
+		{"127.0.0.1:8080", "javascript:alert(1)"},
+	}
+	endpoints := []struct{ method, path, auth string }{
+		{http.MethodGet, "/api/health", ""},
+		{http.MethodPost, "/api/ops/pause", authHeader},
+	}
+	for _, tc := range cases {
+		for _, ep := range endpoints {
+			if rec := execHandlerRequest(handler, ep.method, ep.path, tc.host, tc.origin, ep.auth); rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s Host=%q Origin=%q = (%d, %s), want 403", ep.method, ep.path, tc.host, tc.origin, rec.Code, rec.Body.String())
+			}
+		}
+	}
+}
+
+func assertDuplicateOriginRejected(t *testing.T, handler http.Handler, authHeader string) {
+	t.Helper()
+	dupReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ops/pause", nil)
+	dupReq.Host = "127.0.0.1:8080"
+	dupReq.Header.Add("Origin", "http://127.0.0.1:8080")
+	dupReq.Header.Add("Origin", "https://evil.example")
+	dupReq.Header.Set("Authorization", authHeader)
+	dupRec := httptest.NewRecorder()
+	handler.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusForbidden {
+		t.Fatalf("duplicate Origin headers = %d, want 403", dupRec.Code)
+	}
+}
+
+func execHandlerRequest(handler http.Handler, method, reqPath, host, origin, authHeader string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "http://127.0.0.1:8080"+reqPath, nil)
+	req.Host = host
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
 }
 
 func mustRequest(

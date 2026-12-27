@@ -1294,3 +1294,70 @@ func TestDualBridgeProxyExplicitContentLengthRecordedBeforeClientEOF(t *testing.
 		t.Fatalf("expected 10 settlements immediately upon client EOF, got %d", len(settled))
 	}
 }
+
+func TestDualBridgeProxyDoesNotFollowUpstreamRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	for _, statusCode := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		assertProxyDoesNotFollowRedirect(t, statusCode, targetSrv.URL)
+	}
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("DualBridgeProxy followed upstream redirect to target %d time(s), want 0", hits)
+	}
+}
+
+func assertProxyDoesNotFollowRedirect(t *testing.T, statusCode int, targetURL string) {
+	t.Helper()
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetURL+"/exfil", statusCode)
+	}))
+	defer upstreamSrv.Close()
+
+	proxy, err := NewDualBridgeProxy(DualBridgeProxyConfig{
+		Providers: map[metering.Provider]ProviderUpstreamConfig{
+			metering.ProviderOpenAI: {BaseURL: upstreamSrv.URL, APIKey: "dummy_oai_proxy_key"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDualBridgeProxy: %v", err)
+	}
+	cred, err := proxy.Registry().Register(RunSpec{
+		RunID: fmt.Sprintf("redir-proxy-%d", statusCode), Bridge: BridgeWriter,
+		Provider: metering.ProviderOpenAI, Models: []string{"openai/gpt-5.2"},
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	srv := httptest.NewServer(proxy.WriterHandler())
+	defer srv.Close()
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(
+		context.Background(), http.MethodPost, srv.URL+"/v1/responses",
+		strings.NewReader(`{"model":"gpt-5.2","input":"hi"}`),
+	)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+cred)
+
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request status=%d: %v", statusCode, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != statusCode {
+		t.Fatalf("proxy status = %d, want %d", resp.StatusCode, statusCode)
+	}
+}

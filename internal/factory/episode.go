@@ -361,7 +361,7 @@ func (s *Service) evaluatePreWriteTriageGate(ctx context.Context, st *episodeSta
 		IssueSnapshotHash:    st.args.SnapshotHash,
 		ApprovedSnapshotHash: stringValue(st.task.TriageApprovedSnapshotHash),
 		ModelAlias:           resolveModelRef(s.daemonCfg, st.repoCfg.Execution.PreWriteTriage.Model),
-		RepoProtectedPaths:   st.repoCfg.ProtectedPaths,
+		ProtectedPaths:       st.repoCfg.Quality.ProtectedPaths,
 		Task:                 agentspecs.TaskSpecFromContract(int(st.issue.Number), st.issue.Title, st.issue.Body, st.contract, nil),
 	})
 	s.metrics.RecordUsage(res.Usage)

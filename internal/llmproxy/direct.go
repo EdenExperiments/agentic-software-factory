@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -40,6 +41,9 @@ var (
 	ErrMalformedJSON = errors.New("malformed completion json")
 	// ErrResponseTooLarge indicates an upstream response exceeded MaxResponseBytes.
 	ErrResponseTooLarge = errors.New("response body exceeds maximum allowed size")
+	// ErrRedirectDisallowed indicates an upstream LLM endpoint returned a 3xx redirect,
+	// which is refused to prevent forwarding provider credentials off-host.
+	ErrRedirectDisallowed = errors.New("upstream redirect disallowed")
 
 	// Compile-time interface verification for core.LLMCompletionPort.
 	_ core.LLMCompletionPort = (*DirectCompletionClient)(nil)
@@ -131,10 +135,7 @@ func NewDirectCompletionClient(cfg DirectCompletionConfig) (*DirectCompletionCli
 	if clk == nil {
 		clk = utcWallClock{}
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Transport: resolveTransport(nil)}
-	}
+	httpClient := buildNoRedirectHTTPClient(cfg.HTTPClient)
 	defaultMaxTok := cfg.DefaultMaxTokens
 	if defaultMaxTok == 0 {
 		defaultMaxTok = defaultDirectMaxTokens
@@ -159,6 +160,28 @@ func NewDirectCompletionClient(cfg DirectCompletionConfig) (*DirectCompletionCli
 		maxResponseBytes:   defaultInt64(cfg.MaxResponseBytes, defaultMaxResponseBodyBytes),
 		clock:              clk,
 	}, nil
+}
+
+func buildNoRedirectHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		return &http.Client{
+			Transport:     resolveTransport(nil),
+			CheckRedirect: rejectUpstreamRedirects,
+		}
+	}
+	cloned := *base
+	if cloned.Transport == nil {
+		cloned.Transport = resolveTransport(nil)
+	}
+	cloned.CheckRedirect = rejectUpstreamRedirects
+	return &cloned
+}
+
+func rejectUpstreamRedirects(req *http.Request, _ []*http.Request) error {
+	if req != nil && req.URL != nil {
+		return fmt.Errorf("%w: refusing redirect to %s://%s%s", ErrRedirectDisallowed, req.URL.Scheme, req.URL.Host, req.URL.Path)
+	}
+	return ErrRedirectDisallowed
 }
 
 func resolveOpenAIEndpoint(ep metering.Endpoint) (metering.Endpoint, error) {
@@ -276,8 +299,7 @@ func (c *DirectCompletionClient) CompleteJSON(ctx context.Context, req core.LLMC
 
 	resp, err := c.httpClient.Do(built.httpReq)
 	if err != nil {
-		c.releaseHoldOnFailure(ctx, hold)
-		return core.LLMCompletionResponse{}, fmt.Errorf("execute completion request: %w", err)
+		return core.LLMCompletionResponse{}, c.handleDoFailure(ctx, hold, resp, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -293,6 +315,18 @@ func (c *DirectCompletionClient) CompleteJSON(ctx context.Context, req core.LLMC
 	}
 
 	return c.consumeAndFinalize(ctx, callCtx, resp, target, built, hold)
+}
+
+func (c *DirectCompletionClient) handleDoFailure(ctx context.Context, hold directBudgetHold, resp *http.Response, err error) error {
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	c.releaseHoldOnFailure(ctx, hold)
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && errors.Is(urlErr.Err, ErrRedirectDisallowed) {
+		return fmt.Errorf("execute completion request: %w", urlErr.Err)
+	}
+	return fmt.Errorf("execute completion request: %w", err)
 }
 
 func validateCompletionRequest(ctx context.Context, req core.LLMCompletionRequest) (json.RawMessage, error) {

@@ -1069,3 +1069,62 @@ func assertDirectValidationErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectCompletionRejectsUpstreamRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	for _, statusCode := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, targetSrv.URL+"/exfil?leak=1", statusCode)
+		}))
+		defer redirectSrv.Close()
+
+		customClient := &http.Client{}
+		assertDirectRedirectRejected(t, statusCode, redirectSrv.URL, nil, "openai/gpt-5.2")
+		assertDirectRedirectRejected(t, statusCode, redirectSrv.URL, customClient, "anthropic/claude-sonnet-4-6")
+		if customClient.CheckRedirect != nil {
+			t.Fatal("NewDirectCompletionClient must not mutate caller-supplied *http.Client")
+		}
+	}
+
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("redirect target was contacted %d time(s), want 0", hits)
+	}
+}
+
+func assertDirectRedirectRejected(t *testing.T, statusCode int, redirectURL string, httpClient *http.Client, modelAlias string) {
+	t.Helper()
+	budget := &directBudgetSpy{reserveAllow: true}
+	client, err := NewDirectCompletionClient(DirectCompletionConfig{
+		Providers: map[metering.Provider]ProviderUpstreamConfig{
+			metering.ProviderOpenAI:    {BaseURL: redirectURL, APIKey: "dummy_oai_redirect"},
+			metering.ProviderAnthropic: {BaseURL: redirectURL, APIKey: "dummy_anth_redirect"},
+		},
+		Budget:     budget,
+		HTTPClient: httpClient,
+	})
+	if err != nil {
+		t.Fatalf("status=%d alias=%s NewDirectCompletionClient: %v", statusCode, modelAlias, err)
+	}
+	_, err = client.CompleteJSON(context.Background(), core.LLMCompletionRequest{
+		ModelAlias: modelAlias,
+		UserPrompt: "do not follow redirect",
+		RunID:      "redir-run",
+		ClaimEpoch: 3,
+	})
+	if !errors.Is(err, ErrRedirectDisallowed) {
+		t.Fatalf("status=%d alias=%s expected ErrRedirectDisallowed, got %v", statusCode, modelAlias, err)
+	}
+	if strings.Contains(err.Error(), "leak=1") {
+		t.Fatalf("status=%d alias=%s redirect error leaked query params: %v", statusCode, modelAlias, err)
+	}
+	_, _, settled, released, _, _ := budget.snapshot()
+	if len(settled) != 0 || len(released) != 1 || released[0].claimEpoch != 3 {
+		t.Fatalf("status=%d alias=%s expected budget release on redirect rejection, settled=%+v released=%+v", statusCode, modelAlias, settled, released)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
 	"github.com/EdenExperiments/agentic-software-factory/internal/codeintel"
 	"github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
@@ -248,22 +249,24 @@ func readFileSafely(filePath string) ([]byte, error) {
 }
 
 func runHardenedGitDiff(ctx context.Context, repoDir, baseRef, headRef string) (string, error) {
-	args := []string{
+	// First 6 args MUST remain literal "-c core.hooksPath=/dev/null -c core.symlinks=false -c core.fsmonitor=false"
+	// to satisfy Semgrep rule go-hardened-git-flags-reminder on every git invocation.
+	cmd := exec.CommandContext(
+		ctx,
+		"git",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.symlinks=false",
 		"-c", "core.fsmonitor=false",
-		"-C", repoDir,
-		"diff", "--no-color",
-	}
+	)
+	cmd.Args = append(cmd.Args, "-C", repoDir, "diff", "--no-color")
 	if strings.TrimSpace(baseRef) != "" {
 		target := strings.TrimSpace(headRef)
 		if target == "" {
 			target = "HEAD"
 		}
-		args = append(args, baseRef+".."+target)
+		cmd.Args = append(cmd.Args, baseRef+".."+target)
 	}
-	// #nosec G204 -- hardened git invocation with disabled hooks/fsmonitor/symlinks.
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = agentruntime.HardenedGitEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("git diff: %w", err)
@@ -275,14 +278,17 @@ func resolveHeadSHA(ctx context.Context, opts reviewOptions) string {
 	if opts.headRef != "" && opts.headRef != "HEAD" {
 		return opts.headRef
 	}
-	// #nosec G204 -- hardened git rev-parse invocation.
-	cmd := exec.CommandContext(ctx, "git",
+	// First 6 args MUST remain literal "-c core.hooksPath=/dev/null -c core.symlinks=false -c core.fsmonitor=false"
+	// to satisfy Semgrep rule go-hardened-git-flags-reminder on every git invocation.
+	cmd := exec.CommandContext(
+		ctx,
+		"git",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.symlinks=false",
 		"-c", "core.fsmonitor=false",
-		"-C", opts.repoDir,
-		"rev-parse", "HEAD",
 	)
+	cmd.Args = append(cmd.Args, "-C", opts.repoDir, "rev-parse", "HEAD")
+	cmd.Env = agentruntime.HardenedGitEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return "HEAD"

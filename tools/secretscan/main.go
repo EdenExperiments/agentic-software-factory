@@ -50,8 +50,51 @@ func run(args []string) int {
 	return 0
 }
 
+var strippedGitConfigEnvPrefixes = []string{
+	"GIT_CONFIG=",
+	"GIT_CONFIG_NOSYSTEM=",
+	"GIT_CONFIG_GLOBAL=",
+	"GIT_CONFIG_PARAMETERS=",
+	"GIT_CONFIG_COUNT=",
+	"GIT_CONFIG_KEY_",
+	"GIT_CONFIG_VALUE_",
+	"GIT_TERMINAL_PROMPT=",
+}
+
+func hardenedGitEnv(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv)+3)
+	for _, kv := range baseEnv {
+		if hasAnyPrefix(kv, strippedGitConfigEnvPrefixes) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	)
+}
+
+func hasAnyPrefix(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func scanStaged(c *secretclassifier.Classifier) (int, error) {
-	out, err := exec.Command("git", "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false", "-c", "core.fsmonitor=false", "diff", "--cached", "--no-color", "-U0").Output()
+	cmd := exec.Command(
+		"git",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.symlinks=false",
+		"-c", "core.fsmonitor=false",
+		"diff", "--cached", "--no-color", "-U0",
+	)
+	cmd.Env = hardenedGitEnv(os.Environ())
+	out, err := cmd.Output()
 	if err != nil {
 		return 0, fmt.Errorf("git diff --cached: %w", err)
 	}
@@ -63,7 +106,15 @@ func scanStaged(c *secretclassifier.Classifier) (int, error) {
 }
 
 func scanAllTracked(c *secretclassifier.Classifier) (int, error) {
-	out, err := exec.Command("git", "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false", "-c", "core.fsmonitor=false", "ls-files", "-z").Output()
+	cmd := exec.Command(
+		"git",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.symlinks=false",
+		"-c", "core.fsmonitor=false",
+		"ls-files", "-z",
+	)
+	cmd.Env = hardenedGitEnv(os.Environ())
+	out, err := cmd.Output()
 	if err != nil {
 		return 0, fmt.Errorf("git ls-files: %w", err)
 	}

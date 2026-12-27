@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/cache"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory"
 	factoryreview "github.com/EdenExperiments/agentic-software-factory/internal/factory/review"
@@ -22,6 +24,7 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/reviewengine"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
@@ -131,11 +134,21 @@ func buildTriageGate(llm core.LLMCompletionPort) (*triage.Gate, error) {
 	return g, nil
 }
 
+const defaultGPGKeyIDEnv = "FACTORYD_GPG_KEY_ID"
+
+type sweepBackend interface {
+	GetTask(ctx context.Context, taskID string) (durable.Task, error)
+	ListTrackedTasksWithPR(ctx context.Context, repo string) ([]durable.Task, error)
+	TransitionTaskCAS(ctx context.Context, taskID string, expectedEpoch int64, update durable.TaskUpdate) (durable.Task, error)
+	ListActiveClaims(ctx context.Context, repo string) ([]durable.TaskClaim, error)
+	CompleteClaimCAS(ctx context.Context, claimID string, expectedEpoch int64) (durable.TaskClaim, error)
+}
+
 type sweepsStackInput struct {
 	BootID        string
 	EnrolledRepos []forge.RepoID
 	FactoryPool   *pgxpool.Pool
-	Backend       factory.Backend
+	Backend       sweepBackend
 	SlotLeaser    *durable.SlotLeaseManager
 	DockerRunner  *agentruntime.DockerRunner
 	GitForge      forge.GitForgePort
@@ -143,6 +156,8 @@ type sweepsStackInput struct {
 	FactorySvc    *factory.Service
 	BlockerWaker  *factoryBlockerWaker
 	TokenProvider func(ctx context.Context) (string, error)
+	CommitSigning config.CommitSigningConfig
+	Getenv        func(string) string
 }
 
 // buildSweepsSuite builds the Task 3.5a recovery sweep suite (blocked-dependency,
@@ -151,72 +166,128 @@ type sweepsStackInput struct {
 func buildSweepsSuite(in sweepsStackInput) (*sweeps.Suite, error) {
 	var cfg sweeps.SuiteConfig
 
-	taskAdapter := &sweepTaskAdapter{
-		pool:    in.FactoryPool,
-		backend: in.Backend,
-		repos:   in.EnrolledRepos,
-	}
 	if in.Backend != nil && in.GitForge != nil {
-		blocked, err := sweeps.NewBlockedTaskSweeper(sweeps.BlockedSweepConfig{
-			Tasks:    taskAdapter,
-			Blockers: &forgeBlockerChecker{gitForge: in.GitForge, tracker: in.WorkTracker},
-			Labels:   &trackerLabelSyncer{tracker: in.WorkTracker},
-		})
+		blocked, merged, err := buildTaskSweepers(in)
 		if err != nil {
-			return nil, fmt.Errorf("init blocked task sweeper: %w", err)
+			return nil, err
 		}
 		cfg.Blocked = blocked
-
-		waker := in.BlockerWaker
-		if waker == nil {
-			waker = &factoryBlockerWaker{}
-		}
-		if in.FactorySvc != nil {
-			waker.SetService(in.FactorySvc)
-		}
-		merged, err := sweeps.NewMissedMergeSweeper(sweeps.MissedMergeSweepConfig{
-			Tasks:        taskAdapter,
-			PRChecker:    &forgePRStatusChecker{gitForge: in.GitForge},
-			Claims:       in.Backend,
-			BlockerWaker: waker,
-			Labels:       &trackerLabelSyncer{tracker: in.WorkTracker},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("init missed merge sweeper: %w", err)
-		}
 		cfg.MissedMerge = merged
 	}
 
-	if in.SlotLeaser != nil && in.DockerRunner != nil && strings.TrimSpace(in.BootID) != "" {
-		reaperAdapter, err := sweeps.NewDockerRunnerReaper(in.DockerRunner)
-		if err != nil {
-			return nil, fmt.Errorf("init docker runner reaper adapter: %w", err)
-		}
-		orphanReaper, err := sweeps.NewOrphanContainerReaper(sweeps.ContainerReaperConfig{
-			CurrentBootID: in.BootID,
-			Leases:        in.SlotLeaser,
-			Containers:    reaperAdapter,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("init orphan container reaper: %w", err)
-		}
-		cfg.OrphanReaper = orphanReaper
+	reaper, err := buildOrphanReaper(in.BootID, in.SlotLeaser, in.DockerRunner)
+	if err != nil {
+		return nil, err
 	}
+	cfg.OrphanReaper = reaper
 
 	if in.Backend != nil {
-		rebaseRunner := sweeps.NewLocalGitRebaseRunner(in.TokenProvider, nil)
-		rebaser, err := sweeps.NewAutoRebaser(sweeps.AutoRebaserConfig{
+		cs, err := buildCommitSigner(in.CommitSigning, in.Getenv)
+		if err != nil {
+			return nil, fmt.Errorf("init commit signer: %w", err)
+		}
+		rebaseRunner := sweeps.NewLocalGitRebaseRunner(in.TokenProvider, cs)
+		rebaser, rebErr := sweeps.NewAutoRebaser(sweeps.AutoRebaserConfig{
 			Tasks:  in.Backend,
-			Runner: rebaseRunner,
+			Git:    rebaseRunner,
 			Labels: &trackerLabelSyncer{tracker: in.WorkTracker},
 		})
-		if err != nil {
-			return nil, fmt.Errorf("init auto-rebaser: %w", err)
+		if rebErr != nil {
+			return nil, fmt.Errorf("init auto-rebaser: %w", rebErr)
 		}
 		cfg.AutoRebaser = rebaser
 	}
 
 	return sweeps.NewSuite(cfg)
+}
+
+func buildTaskSweepers(in sweepsStackInput) (*sweeps.BlockedTaskSweeper, *sweeps.MissedMergeSweeper, error) {
+	taskAdapter := &sweepTaskAdapter{
+		pool:    in.FactoryPool,
+		backend: in.Backend,
+		repos:   in.EnrolledRepos,
+	}
+	blocked, err := sweeps.NewBlockedTaskSweeper(sweeps.BlockedSweepConfig{
+		Tasks:    taskAdapter,
+		Blockers: &forgeBlockerChecker{gitForge: in.GitForge, tracker: in.WorkTracker},
+		Labels:   &trackerLabelSyncer{tracker: in.WorkTracker},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("init blocked task sweeper: %w", err)
+	}
+
+	waker := in.BlockerWaker
+	if waker == nil {
+		waker = &factoryBlockerWaker{}
+	}
+	if in.FactorySvc != nil {
+		waker.SetService(in.FactorySvc)
+	}
+	merged, err := sweeps.NewMissedMergeSweeper(sweeps.MissedMergeSweepConfig{
+		Tasks:        taskAdapter,
+		PRChecker:    &forgePRStatusChecker{gitForge: in.GitForge},
+		Claims:       in.Backend,
+		BlockerWaker: waker,
+		Labels:       &trackerLabelSyncer{tracker: in.WorkTracker},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("init missed merge sweeper: %w", err)
+	}
+	return blocked, merged, nil
+}
+
+func buildOrphanReaper(
+	bootID string,
+	slotLeaser *durable.SlotLeaseManager,
+	dockerRunner *agentruntime.DockerRunner,
+) (*sweeps.OrphanContainerReaper, error) {
+	if slotLeaser == nil || dockerRunner == nil || strings.TrimSpace(bootID) == "" {
+		return nil, nil
+	}
+	reaperAdapter, err := sweeps.NewDockerRunnerReaper(dockerRunner)
+	if err != nil {
+		return nil, fmt.Errorf("init docker runner reaper adapter: %w", err)
+	}
+	orphanReaper, err := sweeps.NewOrphanContainerReaper(sweeps.ContainerReaperConfig{
+		CurrentBootID: bootID,
+		Leases:        slotLeaser,
+		Containers:    reaperAdapter,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init orphan container reaper: %w", err)
+	}
+	return orphanReaper, nil
+}
+
+func buildCommitSigner(cfg config.CommitSigningConfig, getenv func(string) string) (*sweeps.CommitSigner, error) {
+	if !cfg.Enabled {
+		return sweeps.NewCommitSigner(sweeps.SigningConfig{Mode: sweeps.SigningModeOff})
+	}
+	format := strings.ToLower(strings.TrimSpace(cfg.Format))
+	switch format {
+	case string(sweeps.SigningModeSSH):
+		return sweeps.NewCommitSigner(sweeps.SigningConfig{
+			Mode:    sweeps.SigningModeSSH,
+			KeyPath: cfg.KeyPath,
+		})
+	case string(sweeps.SigningModeGPG):
+		var gpgKeyID string
+		if getenv != nil {
+			gpgKeyID = strings.TrimSpace(getenv(defaultGPGKeyIDEnv))
+		}
+		keyPath := strings.TrimSpace(cfg.KeyPath)
+		if gpgKeyID == "" && keyPath != "" && !strings.ContainsAny(keyPath, `/\`) {
+			gpgKeyID = keyPath
+			keyPath = ""
+		}
+		return sweeps.NewCommitSigner(sweeps.SigningConfig{
+			Mode:     sweeps.SigningModeGPG,
+			KeyPath:  keyPath,
+			GPGKeyID: gpgKeyID,
+		})
+	default:
+		return nil, fmt.Errorf("%w: unsupported commit_signing.format %q (expected ssh or gpg)", sweeps.ErrInvalidSigningConfig, cfg.Format)
+	}
 }
 
 func registerSweepsOnWorkers(suite *sweeps.Suite, workers *river.Workers) ([]*river.PeriodicJob, error) {
@@ -226,72 +297,106 @@ func registerSweepsOnWorkers(suite *sweeps.Suite, workers *river.Workers) ([]*ri
 	return suite.RegisterWorkers(workers)
 }
 
-func buildOrphanReaperAndRebaseSuite(
-	bootID string,
-	slotLeaser *durable.SlotLeaseManager,
-	dockerRunner *agentruntime.DockerRunner,
-	tracker forge.WorkTrackerPort,
-	tokenProvider func(ctx context.Context) (string, error),
-	backendHolder *atomic.Pointer[factory.PostgresBackend],
-) (*sweeps.Suite, error) {
-	var cfg sweeps.SuiteConfig
-	if slotLeaser != nil && dockerRunner != nil && strings.TrimSpace(bootID) != "" {
-		reaperAdapter, err := sweeps.NewDockerRunnerReaper(dockerRunner)
-		if err != nil {
-			return nil, fmt.Errorf("init docker runner reaper adapter: %w", err)
-		}
-		orphanReaper, err := sweeps.NewOrphanContainerReaper(sweeps.ContainerReaperConfig{
-			CurrentBootID: bootID,
-			Leases:        slotLeaser,
-			Containers:    reaperAdapter,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("init orphan container reaper: %w", err)
-		}
-		cfg.OrphanReaper = orphanReaper
-	}
-	rebaseRunner := sweeps.NewLocalGitRebaseRunner(tokenProvider, nil)
-	rebaser, err := sweeps.NewAutoRebaser(sweeps.AutoRebaserConfig{
-		Tasks:  &lateBackendAdapter{holder: backendHolder},
-		Runner: rebaseRunner,
-		Labels: &trackerLabelSyncer{tracker: tracker},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("init auto-rebaser: %w", err)
-	}
-	cfg.AutoRebaser = rebaser
-	return sweeps.NewSuite(cfg)
+// lateEpisodeWorker delegates River factory_episode jobs to a late-bound
+// *factory.Service so the worker is registered in river.Workers BEFORE
+// durable.NewRiverHost snapshots workersMap.
+type lateEpisodeWorker struct {
+	river.WorkerDefaults[factory.EpisodeJobArgs]
+	svc atomic.Pointer[factory.Service]
 }
 
-func buildTaskSweepsSuite(
-	taskAdapter *sweepTaskAdapter,
-	backendHolder *atomic.Pointer[factory.PostgresBackend],
-	gitForge forge.GitForgePort,
-	tracker forge.WorkTrackerPort,
-	waker *factoryBlockerWaker,
-) (*sweeps.Suite, error) {
-	blocked, err := sweeps.NewBlockedTaskSweeper(sweeps.BlockedSweepConfig{
-		Tasks:    taskAdapter,
-		Blockers: &forgeBlockerChecker{gitForge: gitForge, tracker: tracker},
-		Labels:   &trackerLabelSyncer{tracker: tracker},
+func (w *lateEpisodeWorker) SetService(svc *factory.Service) {
+	w.svc.Store(svc)
+}
+
+func (w *lateEpisodeWorker) Work(ctx context.Context, job *river.Job[factory.EpisodeJobArgs]) error {
+	if w == nil {
+		return errors.New("episode worker is nil")
+	}
+	svc := w.svc.Load()
+	if svc == nil {
+		return errors.New("episode worker service is not initialized")
+	}
+	err := svc.RunEpisode(ctx, job.Args)
+	if err == nil {
+		return nil
+	}
+	if workflow.ShouldRetryWithoutConsumingTier0(err) {
+		return err
+	}
+	return river.JobCancel(err)
+}
+
+type factoryRiverWorkersInput struct {
+	DaemonCfg     config.DaemonConfig
+	Dirs          dataDirs
+	Pools         *livePools
+	SlotLeaser    *durable.SlotLeaseManager
+	CacheMgr      *cache.GoCacheManager
+	DockerRunner  *agentruntime.DockerRunner
+	GitForge      forge.GitForgePort
+	WorkTracker   forge.WorkTrackerPort
+	TokenProvider func(ctx context.Context) (string, error)
+	BootID        string
+	Getenv        func(string) string
+	BlockerWaker  *factoryBlockerWaker
+	BackendHolder *atomic.Pointer[factory.PostgresBackend]
+}
+
+type factoryRiverWorkersBundle struct {
+	workers       *river.Workers
+	periodicJobs  []*river.PeriodicJob
+	episodeWorker *lateEpisodeWorker
+}
+
+// prepareFactoryRiverWorkers registers retention GC, Task 3.5a recovery sweeps,
+// and the late-bound factory_episode worker onto a fresh *river.Workers before
+// durable.NewRiverHost snapshots worker metadata.
+func prepareFactoryRiverWorkers(in factoryRiverWorkersInput) (*factoryRiverWorkersBundle, error) {
+	workers := river.NewWorkers()
+	gcJob, err := initAndRegisterRetentionGC(in.DaemonCfg, in.Dirs, in.Pools, in.CacheMgr, in.DockerRunner, workers)
+	if err != nil {
+		return nil, err
+	}
+	periodicJobs := []*river.PeriodicJob{gcJob}
+
+	var factoryPool *pgxpool.Pool
+	if in.Pools != nil {
+		factoryPool = in.Pools.factory
+	}
+	sweepsSuite, err := buildSweepsSuite(sweepsStackInput{
+		BootID:        in.BootID,
+		EnrolledRepos: enabledEnrolledRepos(in.DaemonCfg.EnrolledRepos),
+		FactoryPool:   factoryPool,
+		Backend:       &lateBackendAdapter{holder: in.BackendHolder},
+		SlotLeaser:    in.SlotLeaser,
+		DockerRunner:  in.DockerRunner,
+		GitForge:      in.GitForge,
+		WorkTracker:   in.WorkTracker,
+		BlockerWaker:  in.BlockerWaker,
+		TokenProvider: in.TokenProvider,
+		CommitSigning: in.DaemonCfg.GitHub.CommitSigning,
+		Getenv:        in.Getenv,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init blocked task sweeper: %w", err)
+		return nil, err
 	}
-	merged, err := sweeps.NewMissedMergeSweeper(sweeps.MissedMergeSweepConfig{
-		Tasks:        taskAdapter,
-		PRChecker:    &forgePRStatusChecker{gitForge: gitForge},
-		Claims:       &lateBackendAdapter{holder: backendHolder},
-		BlockerWaker: waker,
-		Labels:       &trackerLabelSyncer{tracker: tracker},
-	})
+	sweepJobs, err := registerSweepsOnWorkers(sweepsSuite, workers)
 	if err != nil {
-		return nil, fmt.Errorf("init missed merge sweeper: %w", err)
+		return nil, fmt.Errorf("register sweeps workers: %w", err)
 	}
-	return sweeps.NewSuite(sweeps.SuiteConfig{
-		Blocked:     blocked,
-		MissedMerge: merged,
-	})
+	periodicJobs = append(periodicJobs, sweepJobs...)
+
+	episodeWorker := &lateEpisodeWorker{}
+	if err := river.AddWorkerSafely(workers, episodeWorker); err != nil {
+		return nil, fmt.Errorf("register factory episode worker: %w", err)
+	}
+
+	return &factoryRiverWorkersBundle{
+		workers:       workers,
+		periodicJobs:  periodicJobs,
+		episodeWorker: episodeWorker,
+	}, nil
 }
 
 type lateBackendAdapter struct {
@@ -315,6 +420,14 @@ func (l *lateBackendAdapter) GetTask(ctx context.Context, taskID string) (durabl
 		return durable.Task{}, err
 	}
 	return b.GetTask(ctx, taskID)
+}
+
+func (l *lateBackendAdapter) ListTrackedTasksWithPR(ctx context.Context, repo string) ([]durable.Task, error) {
+	b, err := l.backend()
+	if err != nil {
+		return nil, err
+	}
+	return b.ListTrackedTasksWithPR(ctx, repo)
 }
 
 func (l *lateBackendAdapter) TransitionTaskCAS(ctx context.Context, taskID string, expectedEpoch int64, update durable.TaskUpdate) (durable.Task, error) {
@@ -343,7 +456,7 @@ func (l *lateBackendAdapter) CompleteClaimCAS(ctx context.Context, claimID strin
 
 type sweepTaskAdapter struct {
 	pool    *pgxpool.Pool
-	backend factory.Backend
+	backend sweepBackend
 	repos   []forge.RepoID
 }
 
@@ -465,7 +578,7 @@ func (w *factoryBlockerWaker) WakeBlockedBy(ctx context.Context, repoStr string,
 	if err != nil {
 		return err
 	}
-	return svc.WakeBlockedBy(ctx, repo, prNumber, ingress.EventPROpenedOrSynced)
+	return svc.WakeBlockedBy(ctx, repo, prNumber, ingress.EventPullRequestMerged)
 }
 
 type trackerLabelSyncer struct {

@@ -1,11 +1,16 @@
 package factory
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
 	agentfake "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/fake"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory/gate"
@@ -30,12 +35,72 @@ func (s *scriptedReviewPort) Review(_ context.Context, req reviewengine.ReviewRe
 	return s.verdicts[idx], nil
 }
 
+func runReviewTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(
+		"git",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.symlinks=false",
+		"-c", "core.fsmonitor=false",
+		"-c", "user.name=Test User",
+		"-c", "user.email=test@example.com",
+	)
+	cmd.Args = append(cmd.Args, args...)
+	cmd.Dir = dir
+	cmd.Env = agentruntime.HardenedGitEnv(
+		"GIT_AUTHOR_NAME=Test User",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test User",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("git %v failed: %v\nstderr: %s", args, err, stderr.String())
+	}
+	return strings.TrimSpace(stdout.String())
+}
+
+func initReviewTestRepo(t *testing.T) (repoDir, baseSHA, round1SHA, round2SHA string) {
+	t.Helper()
+	repoDir = t.TempDir()
+	runReviewTestGit(t, repoDir, "init")
+
+	writeAndCommit := func(rel, content, msg string) string {
+		dst := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(dst, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+		runReviewTestGit(t, repoDir, "add", "-A")
+		runReviewTestGit(t, repoDir, "commit", "-m", msg)
+		return runReviewTestGit(t, repoDir, "rev-parse", "HEAD")
+	}
+
+	baseSHA = writeAndCommit("internal/auth/token.go", "package auth\n\nfunc Verify(a, b string) bool { return a == b }\n", "chore: base")
+	round1SHA = writeAndCommit("internal/auth/token.go", "package auth\n\nfunc Verify(a, b string) bool { return len(a) == len(b) && a == b }\n", "fix: round 1")
+	round2SHA = writeAndCommit("internal/auth/token.go", "package auth\n\nimport \"crypto/hmac\"\n\nfunc Verify(a, b string) bool { return hmac.Equal([]byte(a), []byte(b)) }\n", "fix: round 2")
+	return repoDir, baseSHA, round1SHA, round2SHA
+}
+
 func newReviewIntegrationEnv(t *testing.T, port reviewengine.ReviewServicePort) (*Service, *MemoryBackend, *forgefake.FakeForge, forge.RepoID) {
 	t.Helper()
 	repo := forge.RepoID{Owner: "org", Name: "app"}
-	cfg := config.DefaultDaemonConfig()
-	cfg.DataDir = t.TempDir()
-	cfg.EnrolledRepos = []config.EnrolledRepoConfig{{Owner: "org", Name: "app", Enabled: true}}
+	cfg := config.DaemonConfig{
+		Version: 1,
+		DataDir: t.TempDir(),
+		Models: config.ModelsConfig{
+			Aliases: map[string]string{
+				"fast":     "anthropic/claude-haiku-4-5",
+				"standard": "anthropic/claude-sonnet-4-6",
+				"critic":   "openai/gpt-5",
+			},
+		},
+		EnrolledRepos: []config.EnrolledRepoConfig{{Owner: "org", Name: "app", Enabled: true}},
+	}
 	ff := forgefake.New(forgefake.WithAutoResolveCoAuthor(true))
 	ff.SeedRepository(forge.Repository{
 		ID:            repo,
@@ -44,7 +109,7 @@ func newReviewIntegrationEnv(t *testing.T, port reviewengine.ReviewServicePort) 
 		Visibility:    forge.VisibilityPrivate,
 		Private:       true,
 	})
-	ff.SeedIssue(forge.Issue{
+	ff.SeedIssue(repo, forge.Issue{
 		Number: 42,
 		Title:  "[Task]: Fix token verify",
 		Body: strings.Join([]string{
@@ -105,11 +170,12 @@ func newReviewIntegrationEnv(t *testing.T, port reviewengine.ReviewServicePort) 
 	return svc, backend, ff, repo
 }
 
-func seedReviewingEpisodeState(t *testing.T, backend *MemoryBackend, repo forge.RepoID, maxRounds int) (*episodeState, episodeArtifactPayload) {
+func seedReviewingEpisodeState(t *testing.T, backend *MemoryBackend, repo forge.RepoID, maxRounds int) (*episodeState, episodeArtifactPayload, string) {
 	t.Helper()
 	ctx := context.Background()
+	repoDir, baseSHA, round1SHA, round2SHA := initReviewTestRepo(t)
 	status := workflow.StateTier0Gate
-	task, err := backend.CreateTask(ctx, durable.Task{
+	task, err := backend.UpsertTask(ctx, durable.Task{
 		TaskID:      "task-42",
 		Repo:        repo.String(),
 		IssueNumber: 42,
@@ -120,12 +186,24 @@ func seedReviewingEpisodeState(t *testing.T, backend *MemoryBackend, repo forge.
 	if err != nil {
 		t.Fatal(err)
 	}
+	claimID := "claim-42"
+	backend.mu.Lock()
+	backend.claims[claimID] = durable.TaskClaim{
+		ClaimID:     claimID,
+		Repo:        repo.String(),
+		IssueNumber: 42,
+		ClaimEpoch:  1,
+		Status:      durable.ClaimStatusActive,
+		OwningPaths: []string{"internal/auth/**"},
+	}
+	backend.mu.Unlock()
 	repoCfg := config.DefaultRepoConfig()
 	repoCfg.Review.Enabled = true
 	repoCfg.Review.MaxRounds = maxRounds
 	st := &episodeState{
 		args: EpisodeJobArgs{
 			TaskID:      task.TaskID,
+			ClaimID:     claimID,
 			Repo:        repo.String(),
 			IssueNumber: 42,
 			ClaimEpoch:  1,
@@ -145,9 +223,9 @@ func seedReviewingEpisodeState(t *testing.T, backend *MemoryBackend, repo forge.
 		},
 	}
 	payload := episodeArtifactPayload{
-		BaseSHA:     "1111111111111111111111111111111111111111",
-		HeadSHA:     "2222222222222222222222222222222222222222",
-		PristineDir: t.TempDir(),
+		BaseSHA:     baseSHA,
+		HeadSHA:     round1SHA,
+		PristineDir: repoDir,
 		GateReport: gate.GateReport{
 			Verdict: gate.VerdictPassed,
 			Passed:  true,
@@ -161,7 +239,52 @@ func seedReviewingEpisodeState(t *testing.T, backend *MemoryBackend, repo forge.
 			OutOfScopeCallouts: []string{"Unlocked out-of-scope edit: pkg/extra/helper.go"},
 		},
 	}
-	return st, payload
+	return st, payload, round2SHA
+}
+
+func mustRunPrePushReview(
+	t *testing.T,
+	ctx context.Context,
+	svc *Service,
+	st *episodeState,
+	payload episodeArtifactPayload,
+	wantDone bool,
+) {
+	t.Helper()
+	done, err := svc.runPrePushReviewAndRoute(ctx, st, payload)
+	if err != nil || done != wantDone {
+		t.Fatalf("expected (done=%v, err=nil), got (%v, %v)", wantDone, done, err)
+	}
+}
+
+func advanceTaskToTier0Gate(t *testing.T, ctx context.Context, backend *MemoryBackend, st *episodeState) {
+	t.Helper()
+	st.task.Status = workflow.StateTier0Gate
+	if _, err := backend.TransitionTaskCAS(ctx, st.task.TaskID, st.task.ClaimEpoch, durable.TaskUpdate{Status: &st.task.Status}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustGetTaskPR(
+	t *testing.T,
+	ctx context.Context,
+	ff *forgefake.FakeForge,
+	repo forge.RepoID,
+	st *episodeState,
+	wantDraft bool,
+) forge.PullRequest {
+	t.Helper()
+	if st.task.PRNumber == nil {
+		t.Fatalf("expected PR number recorded on task")
+	}
+	pr, err := ff.GetPullRequest(ctx, repo, *st.task.PRNumber)
+	if err != nil {
+		t.Fatalf("expected PR #%d: %v", *st.task.PRNumber, err)
+	}
+	if pr.Draft != wantDraft {
+		t.Fatalf("expected PR #%d draft=%v, got %v", pr.Number, wantDraft, pr.Draft)
+	}
+	return pr
 }
 
 func TestFactoryPrePushReview_SendBackThenIncrementalApprove(t *testing.T) {
@@ -194,40 +317,24 @@ func TestFactoryPrePushReview_SendBackThenIncrementalApprove(t *testing.T) {
 	}
 
 	svc, backend, ff, repo := newReviewIntegrationEnv(t, port)
-	st, payload := seedReviewingEpisodeState(t, backend, repo, 3)
+	st, payload, round2SHA := seedReviewingEpisodeState(t, backend, repo, 3)
 
 	// Round 1: send_back returns done=false for Writer retry.
-	done, err := svc.runPrePushReviewAndRoute(ctx, st, payload)
-	if err != nil || done {
-		t.Fatalf("round 1 expected (done=false, err=nil), got (%v, %v)", done, err)
-	}
+	mustRunPrePushReview(t, ctx, svc, st, payload, false)
 	if st.task.Status != workflow.StateWriting || st.reviewRounds != 1 || !strings.Contains(st.failureNote, finding.Fingerprint) {
 		t.Fatalf("unexpected state after round 1: status=%s rounds=%d note=%q", st.task.Status, st.reviewRounds, st.failureNote)
 	}
 
 	// Simulate Writer retry reaching Tier-0 gate with new head SHA.
-	st.task.Status = workflow.StateTier0Gate
-	_, err = backend.TransitionTaskCAS(ctx, st.task.TaskID, st.task.ClaimEpoch, durable.TaskUpdate{Status: &st.task.Status})
-	if err != nil {
-		t.Fatal(err)
-	}
+	advanceTaskToTier0Gate(t, ctx, backend, st)
 	payload2 := payload
-	payload2.HeadSHA = "3333333333333333333333333333333333333333"
+	payload2.HeadSHA = round2SHA
 
-	done, err = svc.runPrePushReviewAndRoute(ctx, st, payload2)
-	if err != nil || !done {
-		t.Fatalf("round 2 expected (done=true, err=nil), got (%v, %v)", done, err)
-	}
+	mustRunPrePushReview(t, ctx, svc, st, payload2, true)
 	if port.calls[1].PrevHeadSHA != payload.HeadSHA {
 		t.Fatalf("round 2 should use PrevHeadSHA=%s, got %s", payload.HeadSHA, port.calls[1].PrevHeadSHA)
 	}
-	pr, err := ff.GetPullRequest(ctx, repo, 1)
-	if err != nil {
-		t.Fatalf("expected Ready PR #1: %v", err)
-	}
-	if pr.Draft {
-		t.Fatalf("expected converged PR #1 to be Ready, got Draft")
-	}
+	pr := mustGetTaskPR(t, ctx, ff, repo, st, false)
 	if !strings.Contains(pr.Body, "Out-of-Scope `owning_paths` Callouts") || !strings.Contains(pr.Body, "writer=`$0.0800`, review=`$0.0300`, total=`$0.1100`") {
 		t.Fatalf("PR body missing expected review/cost/scope sections:\n%s", pr.Body)
 	}
@@ -251,35 +358,20 @@ func TestFactoryPrePushReview_NonConvergenceCreatesDraftNeedsAttentionPR(t *test
 	}
 	port := &scriptedReviewPort{verdicts: []reviewengine.ReviewVerdict{sendBack, sendBack}}
 	svc, backend, ff, repo := newReviewIntegrationEnv(t, port)
-	st, payload := seedReviewingEpisodeState(t, backend, repo, 3)
+	st, payload, round2SHA := seedReviewingEpisodeState(t, backend, repo, 3)
 
 	// Round 1: send_back.
-	if done, err := svc.runPrePushReviewAndRoute(ctx, st, payload); err != nil || done {
-		t.Fatalf("round 1 failed: done=%v err=%v", done, err)
-	}
-	st.task.Status = workflow.StateTier0Gate
-	_, err := backend.TransitionTaskCAS(ctx, st.task.TaskID, st.task.ClaimEpoch, durable.TaskUpdate{Status: &st.task.Status})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustRunPrePushReview(t, ctx, svc, st, payload, false)
+	advanceTaskToTier0Gate(t, ctx, backend, st)
 	payload2 := payload
-	payload2.HeadSHA = "4444444444444444444444444444444444444444"
+	payload2.HeadSHA = round2SHA
 
 	// Round 2: same finding repeats -> non-convergence -> Draft PR + factory:needs-attention.
-	done, err := svc.runPrePushReviewAndRoute(ctx, st, payload2)
-	if err != nil || !done {
-		t.Fatalf("round 2 expected (done=true, err=nil), got (%v, %v)", done, err)
-	}
+	mustRunPrePushReview(t, ctx, svc, st, payload2, true)
 	if st.task.Status != workflow.StateNeedsAttention {
 		t.Fatalf("expected task status needs_attention, got %s", st.task.Status)
 	}
-	pr, err := ff.GetPullRequest(ctx, repo, 1)
-	if err != nil {
-		t.Fatalf("expected Draft PR #1: %v", err)
-	}
-	if !pr.Draft {
-		t.Fatalf("expected non-converged PR #1 to remain Draft")
-	}
+	pr := mustGetTaskPR(t, ctx, ff, repo, st, true)
 	if !strings.Contains(pr.Body, "Draft PR (`factory:needs-attention`)") || !strings.Contains(pr.Body, "`NON_CONVERGED`") {
 		t.Fatalf("draft PR body missing non-convergence banner:\n%s", pr.Body)
 	}

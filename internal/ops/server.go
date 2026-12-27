@@ -2,7 +2,9 @@ package ops
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,12 +32,16 @@ const (
 	defaultMaxHeaderBytes      = 1 << 20 // 1 MiB
 	maxOpsRequestBodyBytes     = 64 << 10
 	maxTraceIDHeaderLen        = 128
+	ephemeralCredByteLen       = 32
 	prometheusTextContentType  = "text/plain; version=0.0.4; charset=utf-8"
 	defaultOpsAuditActor       = "ops_api"
 	errMsgUnauthorized         = "unauthorized"
+	errMsgForbiddenHost        = "forbidden host"
+	errMsgForbiddenOrigin      = "forbidden origin"
 	errMsgMethodNotAllowed     = "method not allowed"
 	errMsgInvalidJSONBody      = "invalid json body"
 	headerAuthorization        = "Authorization"
+	headerOrigin               = "Origin"
 	headerTraceID              = "X-Trace-Id"
 	headerContentType          = "Content-Type"
 	contentTypeApplicationJSON = "application/json; charset=utf-8"
@@ -49,6 +57,8 @@ type ServerConfig struct {
 	ListenAddr        string
 	BearerToken       string
 	RequireAuth       bool
+	AllowedHosts      []string
+	AllowedOrigins    []string
 	OpsState          core.OpsStatePort
 	Drainer           Drainer
 	AuditLog          AuditLogStore
@@ -77,10 +87,18 @@ type opsActionRequest struct {
 	Reason string `json:"reason"`
 }
 
+type allowedHostRule struct {
+	host string
+	port string
+}
+
 // Server serves /api/health, /api/ops/*, and /metrics.
 type Server struct {
 	listenAddr        string
 	bearerCredential  []byte
+	authReads         bool
+	allowedHosts      []allowedHostRule
+	allowedOrigins    map[string]struct{}
 	opsState          core.OpsStatePort
 	drainer           Drainer
 	auditLog          AuditLogStore
@@ -105,15 +123,25 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if addr == "" {
 		addr = defaultOpsListenAddr
 	}
-	trimmedCred := strings.TrimSpace(cfg.BearerToken)
-	credLen := len(trimmedCred)
-	if credLen == 0 && (cfg.RequireAuth || isNonLoopbackAddr(addr)) {
-		return nil, errors.New("ops server: bearer token is required for non-loopback or auth-enforced listener")
+	authReads, cred, err := resolveServerCredentials(cfg, addr)
+	if err != nil {
+		return nil, err
+	}
+	allowedHosts, err := parseAllowedHosts(cfg.AllowedHosts)
+	if err != nil {
+		return nil, err
+	}
+	allowedOrigins, err := parseAllowedOrigins(cfg.AllowedOrigins)
+	if err != nil {
+		return nil, err
 	}
 
 	s := &Server{
 		listenAddr:        addr,
-		bearerCredential:  []byte(trimmedCred),
+		bearerCredential:  cred,
+		authReads:         authReads,
+		allowedHosts:      allowedHosts,
+		allowedOrigins:    allowedOrigins,
 		opsState:          cfg.OpsState,
 		drainer:           cfg.Drainer,
 		auditLog:          cfg.AuditLog,
@@ -129,6 +157,67 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	s.handler = s.buildHandler()
 	return s, nil
+}
+
+func resolveServerCredentials(cfg ServerConfig, addr string) (bool, []byte, error) {
+	trimmedCred := strings.TrimSpace(cfg.BearerToken)
+	if len(trimmedCred) > 0 {
+		return true, []byte(trimmedCred), nil
+	}
+	if cfg.RequireAuth || isNonLoopbackAddr(addr) {
+		return false, nil, errors.New("ops server: bearer token is required for non-loopback or auth-enforced listener")
+	}
+	ephemeralCred, err := generateEphemeralCredential()
+	if err != nil {
+		return false, nil, err
+	}
+	return false, ephemeralCred, nil
+}
+
+func generateEphemeralCredential() ([]byte, error) {
+	var raw [ephemeralCredByteLen]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return nil, fmt.Errorf("ops server: generate ephemeral bearer credential: %w", err)
+	}
+	return []byte(hex.EncodeToString(raw[:])), nil
+}
+
+func parseAllowedHosts(entries []string) ([]allowedHostRule, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	rules := make([]allowedHostRule, 0, len(entries))
+	for _, raw := range entries {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		host, port, ok := parseHostHeader(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("ops server: invalid allowed host %q", raw)
+		}
+		rules = append(rules, allowedHostRule{host: host, port: port})
+	}
+	return rules, nil
+}
+
+func parseAllowedOrigins(entries []string) (map[string]struct{}, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]struct{}, len(entries))
+	for _, raw := range entries {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		scheme, host, port, ok := parseOriginHeader(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("ops server: invalid allowed origin %q", raw)
+		}
+		out[formatCanonicalOrigin(scheme, host, port)] = struct{}{}
+	}
+	return out, nil
 }
 
 func durationOrDefault(v, fallback time.Duration) time.Duration {
@@ -154,7 +243,14 @@ func isNonLoopbackAddr(addr string) bool {
 	return ip == nil || !ip.IsLoopback()
 }
 
-// Handler returns the configured http.Handler with trace_id and Bearer auth middleware.
+// MutationToken returns the Bearer credential required for mutating /api/ops/* endpoints.
+// When ServerConfig.BearerToken is omitted on a loopback listener, this returns the
+// cryptographically random ephemeral credential generated at NewServer startup.
+func (s *Server) MutationToken() string {
+	return string(s.bearerCredential)
+}
+
+// Handler returns the configured http.Handler with trace_id, Host, Origin, and Bearer auth middleware.
 func (s *Server) Handler() http.Handler {
 	return s.handler
 }
@@ -218,7 +314,13 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/ops/drain", s.handleDrain)
 	mux.HandleFunc("POST /api/ops/resume", s.handleResume)
 
-	return s.withTraceMiddleware(s.withAuthMiddleware(mux))
+	return s.withTraceMiddleware(
+		s.withHostMiddleware(
+			s.withOriginMiddleware(
+				s.withAuthMiddleware(mux),
+			),
+		),
+	)
 }
 
 func (s *Server) withTraceMiddleware(next http.Handler) http.Handler {
@@ -251,9 +353,190 @@ func sanitizeTraceHeader(raw string) string {
 	return trimmed
 }
 
+func (s *Server) withHostMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAllowedHost(r.Host) {
+			writeJSONError(w, http.StatusForbidden, errMsgForbiddenHost, TraceIDFromContext(r.Context()))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) isAllowedHost(rawHost string) bool {
+	host, port, ok := parseHostHeader(rawHost)
+	if !ok {
+		return false
+	}
+	if isLoopbackHostname(host) {
+		return true
+	}
+	for _, rule := range s.allowedHosts {
+		if rule.host == host && (rule.port == "" || rule.port == port) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) withOriginMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAllowedOrigin(r) {
+			writeJSONError(w, http.StatusForbidden, errMsgForbiddenOrigin, TraceIDFromContext(r.Context()))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) isAllowedOrigin(r *http.Request) bool {
+	vals := r.Header.Values(headerOrigin)
+	if len(vals) == 0 {
+		return true
+	}
+	if len(vals) > 1 {
+		return false
+	}
+	if vals[0] == "" {
+		return true
+	}
+	scheme, origHost, origPort, ok := parseOriginHeader(vals[0])
+	if !ok {
+		return false
+	}
+	if _, allowed := s.allowedOrigins[formatCanonicalOrigin(scheme, origHost, origPort)]; allowed {
+		return true
+	}
+	return isSameOriginLoopback(r.Host, scheme, origHost, origPort)
+}
+
+func isSameOriginLoopback(reqRawHost, scheme, origHost, origPort string) bool {
+	if !isLoopbackHostname(origHost) {
+		return false
+	}
+	reqHost, reqPort, reqOK := parseHostHeader(reqRawHost)
+	if !reqOK {
+		return false
+	}
+	if reqPort == "" {
+		reqPort = defaultPortForScheme(scheme)
+	}
+	return origHost == reqHost && origPort == reqPort
+}
+
+func parseHostHeader(raw string) (string, string, bool) {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n/@\\") {
+		return "", "", false
+	}
+	if strings.HasPrefix(raw, "[") {
+		return parseBracketedHost(raw)
+	}
+	if strings.Contains(raw, ":") {
+		h, p, err := net.SplitHostPort(raw)
+		if err != nil || h == "" || strings.ContainsAny(h, "[]") || !isValidPort(p) {
+			return "", "", false
+		}
+		return strings.ToLower(h), p, true
+	}
+	if strings.ContainsAny(raw, "[]") {
+		return "", "", false
+	}
+	return strings.ToLower(raw), "", true
+}
+
+func parseBracketedHost(raw string) (string, string, bool) {
+	if strings.HasSuffix(raw, "]") {
+		inner := raw[1 : len(raw)-1]
+		ip := net.ParseIP(inner)
+		if ip == nil {
+			return "", "", false
+		}
+		return strings.ToLower(ip.String()), "", true
+	}
+	h, p, err := net.SplitHostPort(raw)
+	if err != nil || !isValidPort(p) {
+		return "", "", false
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return "", "", false
+	}
+	return strings.ToLower(ip.String()), p, true
+}
+
+func parseOriginHeader(raw string) (string, string, string, bool) {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return "", "", "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", "", false
+	}
+	scheme, ok := validateOriginURL(u)
+	if !ok {
+		return "", "", "", false
+	}
+	host, port, ok := parseHostHeader(u.Host)
+	if !ok {
+		return "", "", "", false
+	}
+	if port == "" {
+		port = defaultPortForScheme(scheme)
+	}
+	return scheme, host, port, true
+}
+
+func validateOriginURL(u *url.URL) (string, bool) {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	if u.Host == "" || u.User != nil || u.Opaque != "" {
+		return "", false
+	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return scheme, true
+}
+
+func formatCanonicalOrigin(scheme, host, port string) string {
+	return scheme + "://" + host + ":" + port
+}
+
+func defaultPortForScheme(scheme string) string {
+	if scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func isLoopbackHostname(host string) bool {
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.Equal(net.IPv6loopback)
+}
+
+func isValidPort(p string) bool {
+	if len(p) == 0 || len(p) > 5 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535
+}
+
 func (s *Server) withAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/ops/") && !s.verifyBearerAuth(r.Header.Get(headerAuthorization)) {
+		cleanPath := path.Clean(r.URL.Path)
+		isOpsPath := cleanPath == "/api/ops" || strings.HasPrefix(cleanPath, "/api/ops/")
+		if isOpsPath && (s.authReads || isMutatingMethod(r.Method)) && !s.verifyBearerAuth(r.Header.Get(headerAuthorization)) {
 			writeJSONError(w, http.StatusUnauthorized, errMsgUnauthorized, TraceIDFromContext(r.Context()))
 			return
 		}
@@ -261,9 +544,13 @@ func (s *Server) withAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func isMutatingMethod(method string) bool {
+	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
+}
+
 func (s *Server) verifyBearerAuth(authHeader string) bool {
 	if len(s.bearerCredential) == 0 {
-		return true
+		return false
 	}
 	scheme, rest, found := strings.Cut(strings.TrimSpace(authHeader), " ")
 	if !found || !strings.EqualFold(scheme, "Bearer") {

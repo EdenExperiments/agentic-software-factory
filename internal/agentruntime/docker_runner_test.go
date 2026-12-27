@@ -156,6 +156,7 @@ func TestDockerRunner_BuildRunArgsHardenedFlagsAndMounts(t *testing.T) {
 	}
 
 	assertHasRequiredFlags(t, args, []string{
+		"--pull=never",
 		"--read-only",
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges:true",
@@ -554,6 +555,9 @@ func assertOpenCodeRunArgs(t *testing.T, calls []recordedDockerCall, expectedSec
 	if !slices.Contains(runArgs, "-d") {
 		t.Fatalf("expected detached -d flag in %v", runArgs)
 	}
+	if !slices.Contains(runArgs, "--pull=never") {
+		t.Fatalf("expected --pull=never flag in %v", runArgs)
+	}
 	if !slices.Contains(runArgs, defaultExitWrapperBinary) || !slices.Contains(runArgs, "opencode") {
 		t.Fatalf("expected wrapped opencode serve command in %v", runArgs)
 	}
@@ -691,11 +695,22 @@ func assertRunOneShotHappyPathAndRedaction(t *testing.T, tempRoot string) {
 	if err != nil || res.ExitCode != 0 || res.TimedOut {
 		t.Fatalf("RunOneShot happy path = (%+v, %v)", res, err)
 	}
+	assertDockerRunCallContainsFlag(t, splitRunner.Calls(), "--pull=never")
 	assertNoSecretsLeaked(t, res.Stdout, proxyVal)
 	assertNoSecretsLeaked(t, res.Stderr, "ghp_")
 	if _, statErr := os.Stat(tempDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected TempPaths cleanup, statErr=%v", statErr)
 	}
+}
+
+func assertDockerRunCallContainsFlag(t *testing.T, calls []recordedDockerCall, flag string) {
+	t.Helper()
+	for _, call := range calls {
+		if len(call.Args) > 0 && call.Args[0] == "run" && slices.Contains(call.Args, flag) {
+			return
+		}
+	}
+	t.Fatalf("expected docker run args to contain %q, calls=%v", flag, calls)
 }
 
 func assertRunOneShotTimeoutCleanup(t *testing.T, tempRoot string) {

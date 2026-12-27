@@ -544,45 +544,34 @@ func initLiveFactoryStack(
 	if err != nil {
 		return nil, err
 	}
-	workers := river.NewWorkers()
-	gcJob, err := initAndRegisterRetentionGC(cfg, dirs, pools, rtDeps.cacheMgr, rtDeps.dockerRunner, workers)
-	if err != nil {
-		return nil, err
-	}
-	periodicJobs := []*river.PeriodicJob{gcJob}
-
 	blockerWaker := &factoryBlockerWaker{}
 	var backendHolder atomic.Pointer[factory.PostgresBackend]
-	// Register sweeps workers before NewRiverHost so River snapshots all workers cleanly.
-	orphanReaperSuite, err := buildOrphanReaperAndRebaseSuite(bootID, opsDeps.slotLeaser, rtDeps.dockerRunner, ghClient, ghAuth.Token, &backendHolder)
+	// Register retention GC, sweeps, and the late-bound factory_episode worker
+	// BEFORE durable.NewRiverHost so River snapshots every worker cleanly.
+	workerBundle, err := prepareFactoryRiverWorkers(factoryRiverWorkersInput{
+		DaemonCfg:     cfg,
+		Dirs:          dirs,
+		Pools:         pools,
+		SlotLeaser:    opsDeps.slotLeaser,
+		CacheMgr:      rtDeps.cacheMgr,
+		DockerRunner:  rtDeps.dockerRunner,
+		GitForge:      ghClient,
+		WorkTracker:   ghClient,
+		TokenProvider: ghAuth.Token,
+		BootID:        bootID,
+		Getenv:        getenv,
+		BlockerWaker:  blockerWaker,
+		BackendHolder: &backendHolder,
+	})
 	if err != nil {
 		return nil, err
 	}
-	orphanJobs, err := registerSweepsOnWorkers(orphanReaperSuite, workers)
-	if err != nil {
-		return nil, fmt.Errorf("register sweeps workers: %w", err)
-	}
-	periodicJobs = append(periodicJobs, orphanJobs...)
-
-	taskAdapter := &sweepTaskAdapter{
-		pool:  pools.factory,
-		repos: enabledEnrolledRepos(cfg.EnrolledRepos),
-	}
-	taskSweepsSuite, err := buildTaskSweepsSuite(taskAdapter, &backendHolder, ghClient, ghClient, blockerWaker)
-	if err != nil {
-		return nil, err
-	}
-	taskSweepJobs, err := registerSweepsOnWorkers(taskSweepsSuite, workers)
-	if err != nil {
-		return nil, fmt.Errorf("register task sweeps workers: %w", err)
-	}
-	periodicJobs = append(periodicJobs, taskSweepJobs...)
 
 	riverHost, err := durable.NewRiverHost(pools.factory, durable.RiverHostConfig{
 		Schema:       durable.SchemaFactory,
 		Concurrency:  cfg.Concurrency,
-		Workers:      workers,
-		PeriodicJobs: periodicJobs,
+		Workers:      workerBundle.workers,
+		PeriodicJobs: workerBundle.periodicJobs,
 		Logger:       logger,
 	})
 	if err != nil {
@@ -597,7 +586,6 @@ func initLiveFactoryStack(
 		return nil, fmt.Errorf("init postgres backend: %w", err)
 	}
 	backendHolder.Store(backend)
-	taskAdapter.backend = backend
 
 	svc, err := factory.NewService(factory.ServiceConfig{
 		DaemonConfig:      cfg,
@@ -625,9 +613,7 @@ func initLiveFactoryStack(
 		return nil, fmt.Errorf("init factory service: %w", err)
 	}
 	blockerWaker.SetService(svc)
-	if err := svc.RegisterWorkers(workers); err != nil {
-		return nil, fmt.Errorf("register factory workers: %w", err)
-	}
+	workerBundle.episodeWorker.SetService(svc)
 	if err := riverHost.Start(ctx); err != nil {
 		return nil, fmt.Errorf("start river host: %w", err)
 	}
@@ -653,7 +639,11 @@ func initLiveServers(
 	stack *liveFactoryStack,
 	logger *slog.Logger,
 ) (*liveServers, error) {
-	poller, err := buildIngressPoller(cfg, stack.ghClient, opsDeps, stack.svc, logger)
+	var pollerClient ingress.ForgePollerClient
+	if stack.ghClient != nil {
+		pollerClient = stack.ghClient
+	}
+	poller, err := buildIngressPoller(cfg, pollerClient, opsDeps, stack.svc, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -939,18 +929,23 @@ func initAndRegisterRetentionGC(
 	dockerRunner *agentruntime.DockerRunner,
 	workers *river.Workers,
 ) (*river.PeriodicJob, error) {
-	retentionGC, err := archive.NewRetentionGC(archive.RetentionGCConfig{
-		Retention:         cfg.Retention,
-		ContainersTTL:     archive.DefaultContainersTTL,
-		ArtifactsDir:      dirs.artifacts,
-		ClonesDir:         dirs.clones,
-		SessionsDir:       dirs.sessions,
-		FactoryPool:       pools.factory,
-		ReviewPool:        pools.review,
-		OpsPool:           pools.ops,
-		CacheVolumePruner: cacheMgr,
-		ContainerPruner:   &dockerContainerPruner{runner: dockerRunner},
-	})
+	gcCfg := archive.RetentionGCConfig{
+		Retention:       cfg.Retention,
+		ContainersTTL:   archive.DefaultContainersTTL,
+		ArtifactsDir:    dirs.artifacts,
+		ClonesDir:       dirs.clones,
+		SessionsDir:     dirs.sessions,
+		ContainerPruner: &dockerContainerPruner{runner: dockerRunner},
+	}
+	if pools != nil {
+		gcCfg.FactoryPool = pools.factory
+		gcCfg.ReviewPool = pools.review
+		gcCfg.OpsPool = pools.ops
+	}
+	if cacheMgr != nil {
+		gcCfg.CacheVolumePruner = cacheMgr
+	}
+	retentionGC, err := archive.NewRetentionGC(gcCfg)
 	if err != nil {
 		return nil, fmt.Errorf("init retention gc: %w", err)
 	}
@@ -1014,26 +1009,37 @@ func buildGitHubAuth(ghCfg config.GitHubConfig, getenv func(string) string) (git
 
 func buildIngressPoller(
 	cfg config.DaemonConfig,
-	ghClient *github.Client,
+	client ingress.ForgePollerClient,
 	opsDeps *liveOpsDeps,
 	svc *factory.Service,
 	logger *slog.Logger,
 ) (*ingress.Poller, error) {
 	activeInterval, idleInterval := resolvePollIntervals(cfg.EnrolledRepos)
-	return ingress.NewPoller(ingress.PollerConfig{
+	pollerCfg := ingress.PollerConfig{
 		Repos:              enabledEnrolledRepos(cfg.EnrolledRepos),
-		Client:             ghClient,
-		ETagCache:          opsDeps.etagCache,
-		ProcessedEvents:    opsDeps.processedEvents,
-		Sink:               svc,
-		Wakeup:             svc,
-		Tracker:            svc,
+		Client:             client,
 		ActivePollInterval: activeInterval,
 		IdlePollInterval:   idleInterval,
 		OnPollError: func(repo forge.RepoID, err error) {
-			logger.Warn("ingress poll error", "repo", repo.String(), "error", err)
+			if logger != nil {
+				logger.Warn("ingress poll error", "repo", repo.String(), "error", err)
+			}
 		},
-	})
+	}
+	if opsDeps != nil {
+		if opsDeps.etagCache != nil {
+			pollerCfg.ETagCache = opsDeps.etagCache
+		}
+		if opsDeps.processedEvents != nil {
+			pollerCfg.ProcessedEvents = opsDeps.processedEvents
+		}
+	}
+	if svc != nil {
+		pollerCfg.Sink = svc
+		pollerCfg.Wakeup = svc
+		pollerCfg.Tracker = svc
+	}
+	return ingress.NewPoller(pollerCfg)
 }
 
 func buildOptionalWebhookServer(
@@ -1053,13 +1059,22 @@ func buildOptionalWebhookServer(
 	if len(webhookKey) <= 0 {
 		return nil, fmt.Errorf("environment variable %s is required when github.webhook.enabled=true", webhookKeyEnv)
 	}
-	handler, err := ingress.NewWebhookHandler(ingress.WebhookHandlerConfig{
-		Secret:          webhookKey,
-		Dedup:           opsDeps.webhookDedup,
-		ProcessedEvents: opsDeps.processedEvents,
-		Sink:            svc,
-		Wakeup:          svc,
-	})
+	whCfg := ingress.WebhookHandlerConfig{
+		Secret: webhookKey,
+	}
+	if opsDeps != nil {
+		if opsDeps.webhookDedup != nil {
+			whCfg.Dedup = opsDeps.webhookDedup
+		}
+		if opsDeps.processedEvents != nil {
+			whCfg.ProcessedEvents = opsDeps.processedEvents
+		}
+	}
+	if svc != nil {
+		whCfg.Sink = svc
+		whCfg.Wakeup = svc
+	}
+	handler, err := ingress.NewWebhookHandler(whCfg)
 	if err != nil {
 		return nil, fmt.Errorf("init webhook handler: %w", err)
 	}

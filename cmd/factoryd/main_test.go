@@ -12,10 +12,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+	agentfake "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/fake"
+	"github.com/EdenExperiments/agentic-software-factory/internal/durable"
+	"github.com/EdenExperiments/agentic-software-factory/internal/durable/archive"
+	"github.com/EdenExperiments/agentic-software-factory/internal/factory"
+	"github.com/EdenExperiments/agentic-software-factory/internal/factory/sweeps"
+	forgefake "github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
 	"github.com/EdenExperiments/agentic-software-factory/internal/ops"
@@ -525,5 +535,139 @@ func TestGenerateBootIDAndReloadPricing(t *testing.T) {
 	reloadPricing(table, "", cfgPath, logger)
 	if _, ok := table.Lookup("anthropic/claude-sonnet-4-6"); !ok {
 		t.Fatal("expected pricing reload from daemon config to update table")
+	}
+}
+
+func newLazyTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	poolCfg, err := pgxpool.ParseConfig("postgres://factory@127.0.0.1:1/factory?sslmode=disable")
+	if err != nil {
+		t.Fatalf("pgxpool.ParseConfig: %v", err)
+	}
+	poolCfg.MinConns = 0
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+	if err != nil {
+		t.Fatalf("pgxpool.NewWithConfig: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func assertFactoryRiverWorkersRegistered(t *testing.T, workers *river.Workers) {
+	t.Helper()
+	// River snapshots Workers.workersMap inside durable.NewRiverHost -> river.NewClient.
+	// Attempting to register any duplicate worker kind must fail, proving each worker
+	// was already registered in workers BEFORE NewRiverHost is called.
+	if err := river.AddWorkerSafely(workers, &factory.EpisodeWorker{}); err == nil {
+		t.Fatal("expected factory_episode worker to already be registered before NewRiverHost")
+	}
+	if err := river.AddWorkerSafely(workers, &archive.RetentionGCWorker{}); err == nil {
+		t.Fatal("expected durable_retention_gc worker to already be registered before NewRiverHost")
+	}
+	if err := river.AddWorkerSafely(workers, &sweeps.BlockedSweepWorker{}); err == nil {
+		t.Fatal("expected factory_sweep_blocked worker to already be registered before NewRiverHost")
+	}
+	if err := river.AddWorkerSafely(workers, &sweeps.MissedMergeSweepWorker{}); err == nil {
+		t.Fatal("expected factory_sweep_missed_merge worker to already be registered before NewRiverHost")
+	}
+	if err := river.AddWorkerSafely(workers, &sweeps.AutoRebaseSweepWorker{}); err == nil {
+		t.Fatal("expected factory_sweep_auto_rebase worker to already be registered before NewRiverHost")
+	}
+}
+
+func TestPrepareFactoryRiverWorkersRegistersFactoryEpisodeBeforeNewRiverHost(t *testing.T) {
+	t.Parallel()
+
+	cfg := testDaemonConfig(t)
+	dirs, err := prepareLiveDataDirs(cfg.DataDir)
+	if err != nil {
+		t.Fatalf("prepareLiveDataDirs: %v", err)
+	}
+	pool := newLazyTestPool(t)
+	ff := forgefake.New()
+	blockerWaker := &factoryBlockerWaker{}
+	var backendHolder atomic.Pointer[factory.PostgresBackend]
+
+	bundle, err := prepareFactoryRiverWorkers(factoryRiverWorkersInput{
+		DaemonCfg:     cfg,
+		Dirs:          dirs,
+		Pools:         &livePools{factory: pool},
+		GitForge:      ff,
+		WorkTracker:   ff,
+		BootID:        "boot-test-workers",
+		Getenv:        func(string) string { return "" },
+		BlockerWaker:  blockerWaker,
+		BackendHolder: &backendHolder,
+	})
+	if err != nil {
+		t.Fatalf("prepareFactoryRiverWorkers: %v", err)
+	}
+	if bundle.workers == nil || bundle.episodeWorker == nil {
+		t.Fatalf("expected non-nil workers and episodeWorker, got %+v", bundle)
+	}
+	if len(bundle.periodicJobs) != 3 {
+		t.Fatalf("expected 3 periodic jobs (retention_gc + blocked + missed_merge), got %d", len(bundle.periodicJobs))
+	}
+
+	assertFactoryRiverWorkersRegistered(t, bundle.workers)
+
+	host, err := durable.NewRiverHost(pool, durable.RiverHostConfig{
+		Schema:       durable.SchemaFactory,
+		Concurrency:  cfg.Concurrency,
+		Workers:      bundle.workers,
+		PeriodicJobs: bundle.periodicJobs,
+		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	if err != nil || host == nil {
+		t.Fatalf("durable.NewRiverHost with prepared workers: host=%v err=%v", host, err)
+	}
+}
+
+func TestLateEpisodeWorkerDelegation(t *testing.T) {
+	t.Parallel()
+
+	worker := &lateEpisodeWorker{}
+	job := &river.Job[factory.EpisodeJobArgs]{
+		Args: factory.EpisodeJobArgs{
+			TaskID:      "task-missing",
+			Repo:        "your-org/your-repo",
+			IssueNumber: 1,
+		},
+	}
+	if err := worker.Work(context.Background(), job); err == nil || !strings.Contains(err.Error(), "not initialized") {
+		t.Fatalf("expected not-initialized error before SetService, got %v", err)
+	}
+
+	cfg := testDaemonConfig(t)
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	classifier := secretclassifier.New()
+	opsState, budget, _, err := initDryRunOpsStores(cfg, logger, classifier)
+	if err != nil {
+		t.Fatalf("initDryRunOpsStores: %v", err)
+	}
+	ff := forgefake.New()
+	svc, err := factory.NewService(factory.ServiceConfig{
+		DaemonConfig: cfg,
+		Backend:      factory.NewMemoryBackend(factory.MemoryBackendConfig{}),
+		GitForge:     ff,
+		WorkTracker:  ff,
+		Agent:        agentfake.NewFakeAgentAdapter(agentfake.Config{}),
+		Budget:       budget,
+		OpsState:     opsState,
+		DryRun:       true,
+		DataDir:      cfg.DataDir,
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatalf("factory.NewService: %v", err)
+	}
+
+	worker.SetService(svc)
+	err = worker.Work(context.Background(), job)
+	if err == nil {
+		t.Fatal("expected error when delegating unknown task to svc.RunEpisode")
+	}
+	if strings.Contains(err.Error(), "not initialized") {
+		t.Fatalf("expected worker to delegate to bound service, got %v", err)
 	}
 }

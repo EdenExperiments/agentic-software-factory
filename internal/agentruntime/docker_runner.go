@@ -1328,7 +1328,7 @@ func (d *DockerRunner) resolveRuntime(spec ContainerLaunchSpec) (string, error) 
 }
 
 func (d *DockerRunner) buildCoreHardeningArgs(spec ContainerLaunchSpec) []string {
-	args := []string{"run"}
+	args := []string{"run", "--pull=never"}
 	if spec.Detached {
 		args = append(args, "-d")
 	} else if spec.AutoRemove {
