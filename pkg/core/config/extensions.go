@@ -10,7 +10,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const maxAliasDepth = 16
+const (
+	maxAliasDepth    = 16
+	maxResolvedNodes = 4096
+)
 
 func decodeStrictYAMLWithExtensions(data []byte, dst any) (map[string]any, error) {
 	var doc yaml.Node
@@ -31,7 +34,8 @@ func decodeStrictYAMLWithExtensions(data []byte, dst any) (map[string]any, error
 	if len(exts) == 0 {
 		return nil, decodeStrictYAML(data, dst)
 	}
-	resolved, err := resolveNodeAliases(filtered, 0)
+	budget := maxResolvedNodes
+	resolved, err := resolveNodeAliases(filtered, 0, &budget)
 	if err != nil {
 		return nil, err
 	}
@@ -69,24 +73,28 @@ func splitTopLevelExtensions(root *yaml.Node) (*yaml.Node, map[string]any, error
 	return filtered, exts, nil
 }
 
-func resolveNodeAliases(node *yaml.Node, depth int) (*yaml.Node, error) {
+func resolveNodeAliases(node *yaml.Node, depth int, budget *int) (*yaml.Node, error) {
 	if node == nil {
 		return nil, nil
+	}
+	if budget != nil {
+		if *budget--; *budget < 0 {
+			return nil, errors.New("yaml alias expansion exceeds maximum node budget")
+		}
 	}
 	if node.Kind == yaml.AliasNode {
 		if depth >= maxAliasDepth {
 			return nil, errors.New("yaml alias nesting exceeds maximum depth")
 		}
-		return resolveNodeAliases(node.Alias, depth+1)
+		return resolveNodeAliases(node.Alias, depth+1, budget)
 	}
 	cp := *node
 	cp.Anchor, cp.Content = "", make([]*yaml.Node, len(node.Content))
 	for i, child := range node.Content {
-		rc, err := resolveNodeAliases(child, depth)
-		if err != nil {
+		var err error
+		if cp.Content[i], err = resolveNodeAliases(child, depth, budget); err != nil {
 			return nil, err
 		}
-		cp.Content[i] = rc
 	}
 	return &cp, nil
 }

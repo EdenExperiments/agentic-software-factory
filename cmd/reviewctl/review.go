@@ -258,8 +258,11 @@ func resolveReviewModels(opts reviewOptions, repoCfg config.RepoConfig, mode rev
 	}
 	writerModel = ResolveModelAlias(firstNonEmptyStr(repoCfg.Execution.Lanes[config.LaneWriter].Model, repoCfg.Execution.DefaultModel, "standard"), aliases)
 	lensModel = ResolveModelAlias(firstNonEmptyStr(repoCfg.Execution.Lanes[lensLane].Model, repoCfg.Execution.DefaultModel, "standard"), aliases)
-	criticAltModel = ResolveModelAlias(firstNonEmptyStr(repoCfg.Execution.Lanes[config.LaneCritic].Model, "critic_alt"), aliases)
-	return writerModel, lensModel, lensModel, criticAltModel
+	criticRaw := strings.TrimSpace(repoCfg.Execution.Lanes[config.LaneCritic].Model)
+	if criticRaw == "" || criticRaw == "critic_alt" {
+		return writerModel, lensModel, lensModel, ResolveModelAlias("critic_alt", aliases)
+	}
+	return writerModel, lensModel, ResolveModelAlias(criticRaw, aliases), ""
 }
 
 func executeDryRunReview(req reviewengine.ReviewRequest) reviewengine.ReviewVerdict {

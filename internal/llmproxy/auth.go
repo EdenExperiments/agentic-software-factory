@@ -66,21 +66,21 @@ func (u parsedUpstream) resolveAuthHeader() (string, string, error) {
 		if tok := strings.TrimSpace(u.tokenSource.Token()); len(tok) > 0 {
 			return "Authorization", "Bearer " + tok, nil
 		}
-		return "", "", fmt.Errorf("%w: provider %s has no active oauth token", ErrProviderAuthUnavailable, u.providerName)
+		return "", "", fmt.Errorf("%w: provider %s oauth token empty", ErrProviderAuthUnavailable, u.providerName)
 	case config.ProviderAuthModeAPIKey:
 		if len(u.cred) <= 0 {
-			return "", "", fmt.Errorf("%w: provider %s has empty api key", ErrProviderAuthUnavailable, u.providerName)
+			return "", "", fmt.Errorf("%w: provider %s api key empty", ErrProviderAuthUnavailable, u.providerName)
 		}
-		switch u.protocol {
-		case config.ProviderProtocolAnthropic:
+		if u.protocol == config.ProviderProtocolAnthropic {
 			return "x-api-key", u.cred, nil
-		case config.ProviderProtocolOpenAIChat, config.ProviderProtocolOpenAIResponses:
-			return "Authorization", "Bearer " + u.cred, nil
-		case config.ProviderProtocolGoogle:
-			return "x-goog-api-key", u.cred, nil
-		default:
-			return "", "", fmt.Errorf("%w: unsupported protocol %q", ErrProviderAuthUnavailable, u.protocol)
 		}
+		if u.protocol == config.ProviderProtocolGoogle {
+			return "x-goog-api-key", u.cred, nil
+		}
+		if u.protocol == config.ProviderProtocolOpenAIChat || u.protocol == config.ProviderProtocolOpenAIResponses {
+			return "Authorization", "Bearer " + u.cred, nil
+		}
+		return "", "", fmt.Errorf("%w: unsupported protocol %q", ErrProviderAuthUnavailable, u.protocol)
 	default:
 		return "", "", fmt.Errorf("%w: unsupported auth_mode %q", ErrProviderAuthUnavailable, u.authMode)
 	}
@@ -101,7 +101,7 @@ func rotateProviderInMap(providers map[metering.Provider]parsedUpstream, provide
 		return fmt.Errorf("%w: %s", ErrProviderNotConfigured, name)
 	}
 	if up.authMode != config.ProviderAuthModeOAuthRotating || up.tokenSource == nil {
-		return fmt.Errorf("provider %s is not configured with auth_mode oauth_rotating", name)
+		return fmt.Errorf("provider %s is not oauth_rotating", name)
 	}
 	if classifier != nil && strings.TrimSpace(newToken) != "" {
 		classifier.RegisterLiteral("llmproxy_oauth_"+string(name), strings.TrimSpace(newToken))

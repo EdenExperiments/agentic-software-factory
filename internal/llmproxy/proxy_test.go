@@ -1357,7 +1357,10 @@ func assertProxyDoesNotFollowRedirect(t *testing.T, statusCode int, targetURL st
 		t.Fatalf("proxy request status=%d: %v", statusCode, err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != statusCode {
-		t.Fatalf("proxy status = %d, want %d", resp.StatusCode, statusCode)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("proxy status = %d, want %d (upstream=%d)", resp.StatusCode, http.StatusBadGateway, statusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		t.Fatalf("expected Location header stripped on rejected 3xx, got %q", loc)
 	}
 }

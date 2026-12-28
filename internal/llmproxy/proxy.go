@@ -98,8 +98,8 @@ func resolveEnvProvider(name string, proto config.ProviderProtocol, mode config.
 		return ProviderUpstreamConfig{}, false, nil
 	}
 	if mode == config.ProviderAuthModeOAuthRotating {
-		src, err := NewRotatingTokenSource(cred, nil, "llmproxy_oauth_"+name)
-		up.TokenSource = src
+		var err error
+		up.TokenSource, err = NewRotatingTokenSource(cred, nil, "llmproxy_oauth_"+name)
 		return up, err == nil, err
 	}
 	up.APIKey = cred
@@ -274,18 +274,14 @@ func parseOneUpstreamProvider(rawProvider metering.Provider, up ProviderUpstream
 	if err := config.ValidateProviderBaseURL(rawURL); err != nil {
 		return parsedUpstream{}, fmt.Errorf("provider %s invalid base_url %q: %w", name, up.BaseURL, err)
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return parsedUpstream{}, fmt.Errorf("provider %s invalid base_url %q: %w", name, up.BaseURL, err)
-	}
+	u, _ := url.Parse(rawURL)
 	authMode, cred, tokSrc, err := resolveUpstreamAuth(name, pcfg.EffectiveAuthMode(), up)
 	if err != nil {
 		return parsedUpstream{}, err
 	}
 	return parsedUpstream{
-		providerName: metering.Provider(name), protocol: proto,
-		protocolExplicit: strings.TrimSpace(string(up.Protocol)) != "",
-		wireProvider:     wireProvider, baseURL: u, authMode: authMode, cred: cred, tokenSource: tokSrc,
+		providerName: metering.Provider(name), protocol: proto, protocolExplicit: strings.TrimSpace(string(up.Protocol)) != "",
+		wireProvider: wireProvider, baseURL: u, authMode: authMode, cred: cred, tokenSource: tokSrc,
 	}, nil
 }
 
@@ -818,15 +814,13 @@ func (p *DualBridgeProxy) buildReverseProxy(
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			rewriteUpstreamRequest(pr, route, upstream, body)
 		},
-		ModifyResponse: func(res *http.Response) error {
-			if res.StatusCode >= 200 && res.StatusCode < 300 {
-				res.Header.Del("Content-Length")
-				res.ContentLength = -1
-			}
-			return nil
-		},
+		ModifyResponse: modifyUpstreamResponse,
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
 			if teeW.wroteHeader {
+				return
+			}
+			if errors.Is(err, ErrRedirectDisallowed) {
+				writeJSONError(rw, http.StatusBadGateway, "api_error", "upstream_redirect_disallowed", "upstream redirect disallowed")
 				return
 			}
 			latest, ok := p.registry.Get(run.RunID)
@@ -841,6 +835,18 @@ func (p *DualBridgeProxy) buildReverseProxy(
 			writeJSONError(rw, http.StatusBadGateway, "api_error", "upstream_error", err.Error())
 		},
 	}
+}
+
+func modifyUpstreamResponse(res *http.Response) error {
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		_ = res.Body.Close()
+		return fmt.Errorf("%w: upstream returned HTTP %d", ErrRedirectDisallowed, res.StatusCode)
+	}
+	if res.StatusCode >= 200 && res.StatusCode < 300 {
+		res.Header.Del("Content-Length")
+		res.ContentLength = -1
+	}
+	return nil
 }
 
 func rewriteUpstreamRequest(pr *httputil.ProxyRequest, route NormalizedRoute, upstream parsedUpstream, body []byte) {

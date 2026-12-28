@@ -46,9 +46,7 @@ llm_proxy:
     - "/v1beta/models/{model}:generateContent"
     - "/v1beta/models/{model}:streamGenerateContent"
   providers:
-    # Arbitrary named providers mapped to wire protocols (anthropic | openai_chat | openai_responses | google).
-    # Single-provider-capable default: credentials are only required for providers referenced by enabled model aliases.
-    # auth_mode: api_key (default) | none (explicit keyless local Ollama/vLLM) | oauth_rotating (host-proxied rotating token via atomic.Pointer).
+    # Arbitrary named providers mapped to wire protocols (anthropic | openai_chat | openai_responses | google) and auth_mode (api_key | none | oauth_rotating).
     anthropic:
       protocol: "anthropic"
       base_url: "https://api.anthropic.com"

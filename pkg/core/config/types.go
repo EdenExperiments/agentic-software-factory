@@ -189,18 +189,13 @@ func (p ProviderProtocol) IsValid() bool {
 
 // InferProviderProtocol maps built-in provider names to default wire protocols.
 func InferProviderProtocol(providerName string) (ProviderProtocol, bool) {
-	switch strings.ToLower(strings.TrimSpace(providerName)) {
-	case "anthropic":
-		return ProviderProtocolAnthropic, true
-	case "openai":
-		return ProviderProtocolOpenAIResponses, true
-	case "google":
-		return ProviderProtocolGoogle, true
-	case "openrouter":
-		return ProviderProtocolOpenAIChat, true
-	default:
-		return "", false
-	}
+	p, ok := map[string]ProviderProtocol{
+		"anthropic":  ProviderProtocolAnthropic,
+		"openai":     ProviderProtocolOpenAIResponses,
+		"google":     ProviderProtocolGoogle,
+		"openrouter": ProviderProtocolOpenAIChat,
+	}[strings.ToLower(strings.TrimSpace(providerName))]
+	return p, ok
 }
 
 // ProviderAuthMode selects how host llmproxy authenticates to an upstream LLM provider.
@@ -233,7 +228,7 @@ type DaemonConfig struct {
 	Retention     RetentionConfig      `yaml:"retention"`
 	Notifications NotificationsConfig  `yaml:"notifications"`
 	EnrolledRepos []EnrolledRepoConfig `yaml:"enrolled_repos"`
-	Extensions    map[string]any       `yaml:"-"`
+	Extensions    map[string]any       `yaml:"-" json:"-"`
 }
 
 // PostgresConfig holds environment variable names for the 4 Postgres roles.
@@ -396,7 +391,7 @@ type RepoConfig struct {
 	Intake        IntakeConfig        `yaml:"intake"`
 	CoAuthor      CoAuthorConfig      `yaml:"co_author"`
 	Skills        SkillsConfig        `yaml:"skills"`
-	Extensions    map[string]any      `yaml:"-"`
+	Extensions    map[string]any      `yaml:"-" json:"-"`
 }
 
 // BranchingConfig configures direct vs. stacked branching behavior.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -15,9 +16,7 @@ func IsValidProviderName(name string) bool {
 	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]
-		isLower := c >= 'a' && c <= 'z'
-		isDigit := c >= '0' && c <= '9'
-		isSep := i > 0 && (c == '_' || c == '-')
+		isLower, isDigit, isSep := c >= 'a' && c <= 'z', c >= '0' && c <= '9', i > 0 && (c == '_' || c == '-')
 		if !isLower && !isDigit && !isSep {
 			return false
 		}
@@ -75,22 +74,13 @@ func ValidateProviderBaseURL(rawURL string) error {
 }
 
 func hasUnsafeBaseURLPath(rawURL string, u *url.URL) bool {
-	lowerRaw := strings.ToLower(rawURL)
-	if strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%2f") ||
-		strings.Contains(lowerRaw, "%5c") || strings.Contains(lowerRaw, "%00") {
+	lo := strings.ToLower(rawURL)
+	if strings.Contains(lo, "%2e") || strings.Contains(lo, "%2f") || strings.Contains(lo, "%5c") || strings.Contains(lo, "%00") {
 		return true
 	}
+	isCtrl := func(r rune) bool { return r < 0x20 || r == 0x7f }
 	for _, p := range []string{u.Path, u.RawPath} {
-		if strings.Contains(p, "..") || strings.Contains(p, `\`) || hasControlChar(p) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasControlChar(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+		if strings.Contains(p, "..") || strings.Contains(p, `\`) || strings.IndexFunc(p, isCtrl) >= 0 {
 			return true
 		}
 	}
@@ -98,17 +88,33 @@ func hasControlChar(s string) bool {
 }
 
 func validateProviderHost(scheme, hostname string) error {
-	host := strings.ToLower(strings.TrimSpace(hostname))
-	if host == "" || host == "metadata.google.internal" {
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	if host == "" || host == "metadata" || host == "instance-data" || host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
 		return fmt.Errorf("blocked or empty host %q", host)
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		return validateProviderIP(scheme, addr.Unmap())
 	}
+	if isNonCanonicalNumericHost(host) {
+		return fmt.Errorf("blocked non-canonical numeric host %q", host)
+	}
 	if scheme == "http" && !isLocalHost(host) {
 		return fmt.Errorf("plaintext http disallowed for public host %q", host)
 	}
 	return nil
+}
+
+func isLocalHost(host string) bool {
+	return host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || !strings.Contains(host, ".")
+}
+
+func isNonCanonicalNumericHost(host string) bool {
+	for _, p := range strings.Split(host, ".") {
+		if _, err := strconv.ParseUint(p, 0, 64); err != nil {
+			return false
+		}
+	}
+	return host != ""
 }
 
 func validateProviderIP(scheme string, a netip.Addr) error {
@@ -119,11 +125,6 @@ func validateProviderIP(scheme string, a netip.Addr) error {
 		return fmt.Errorf("plaintext http disallowed for public IP %s", a)
 	}
 	return nil
-}
-
-func isLocalHost(host string) bool {
-	return host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || !strings.Contains(host, ".")
 }
 
 func normalizeDaemonProviders(proxy *LLMProxyConfig) {

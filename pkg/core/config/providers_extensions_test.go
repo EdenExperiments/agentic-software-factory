@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,23 +28,13 @@ func TestProviderEnumsNamesEndpointsAndBaseURLs(t *testing.T) {
 	if _, ok := (ProviderConfig{Protocol: "invalid"}).EffectiveProtocol("anthropic"); ok || (ProviderConfig{}).EffectiveAuthMode() != ProviderAuthModeAPIKey || (ProviderConfig{AuthMode: " NONE "}).EffectiveAuthMode() != ProviderAuthModeNone {
 		t.Error("EffectiveProtocol/AuthMode mismatch")
 	}
-	for _, s := range []string{"a", "local_ollama", "vllm-1", strings.Repeat("a", 64)} {
-		if !IsValidProviderName(s) {
-			t.Errorf("valid name %q rejected", s)
-		}
-	}
-	for _, s := range []string{"", "-bad", "_bad", "Upper", "a/b", "a.b", "a b", strings.Repeat("a", 65)} {
-		if IsValidProviderName(s) {
-			t.Errorf("invalid name %q accepted", s)
-		}
-	}
-	for _, ep := range []string{"/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1beta/models/{model}:generateContent", "/v1beta/models/{model}:streamGenerateContent"} {
-		if !IsValidEndpointPattern(ep) {
-			t.Errorf("valid ep %q rejected", ep)
-		}
-	}
-	if IsValidEndpointPattern("") || IsValidEndpointPattern("/v1/files") || IsValidEndpointPattern("/v1/../v1/messages") {
-		t.Error("invalid endpoint accepted")
+	if !IsValidProviderName("a") || !IsValidProviderName("local_ollama") || !IsValidProviderName("vllm-1") || !IsValidProviderName(strings.Repeat("a", 64)) ||
+		IsValidProviderName("") || IsValidProviderName("-bad") || IsValidProviderName("_bad") || IsValidProviderName("Upper") ||
+		IsValidProviderName("a/b") || IsValidProviderName("a.b") || IsValidProviderName("a b") || IsValidProviderName(strings.Repeat("a", 65)) ||
+		!IsValidEndpointPattern("/v1/messages") || !IsValidEndpointPattern("/v1/chat/completions") || !IsValidEndpointPattern("/v1/responses") ||
+		!IsValidEndpointPattern("/v1beta/models/{model}:generateContent") || !IsValidEndpointPattern("/v1beta/models/{model}:streamGenerateContent") ||
+		IsValidEndpointPattern("") || IsValidEndpointPattern("/v1/files") || IsValidEndpointPattern("/v1/../v1/messages") {
+		t.Error("unexpected provider name or endpoint validation")
 	}
 	for _, u := range []string{
 		"https://api.anthropic.com", "https://openrouter.ai/api/v1", "https://8.8.8.8/v1",
@@ -62,7 +53,9 @@ func TestProviderEnumsNamesEndpointsAndBaseURLs(t *testing.T) {
 		"https://api.openai.com/v1/%5c/x", "https://api.openai.com/v1/%00", "https://0.0.0.0/v1",
 		"https://[::]/v1", "http://169.254.169.254/latest", "https://169.254.169.254/v1",
 		"http://[fe80::1]:8080/v1", "https://224.0.0.1/v1", "https://metadata.google.internal/v1",
-		"http://api.openai.com/v1", "http://8.8.8.8/v1", "http://:11434/v1",
+		"https://metadata.google.internal./v1", "http://metadata/computeMetadata/v1", "http://instance-data/latest",
+		"http://2852039166/latest", "http://0xa9fea9fe/latest", "http://134744072/v1",
+		"https://0251.0376.0251.0376/v1", "http://api.openai.com/v1", "http://8.8.8.8/v1", "http://:11434/v1",
 	} {
 		if err := ValidateProviderBaseURL(u); err == nil {
 			t.Errorf("invalid url %q accepted", u)
@@ -83,8 +76,7 @@ func TestParseDaemonAndRepo_ProvidersExampleAndExtensions(t *testing.T) {
 		t.Fatalf("oauth_rotating parse err=%v", err)
 	}
 	for _, repl := range [][2]string{
-		{`    - "/v1/messages"`, `    - "/v1/files"`},
-		{"    google:", "    Bad/Name:"},
+		{`    - "/v1/messages"`, `    - "/v1/files"`}, {"    google:", "    Bad/Name:"},
 		{"    google:\n      base_url: \"https://generativelanguage.googleapis.com\"\n      api_key_env: \"GEMINI_API_KEY\"", "    my_vllm:\n      base_url: \"http://127.0.0.1:8000/v1\"\n      auth_mode: \"none\""},
 		{`      api_key_env: "GEMINI_API_KEY"`, "      auth_mode: \"mtls\"\n      api_key_env: \"GEMINI_API_KEY\""},
 		{`      api_key_env: "GEMINI_API_KEY"`, "      auth_mode: \"none\"\n      api_key_env: \"GEMINI_API_KEY\""},
@@ -97,21 +89,22 @@ func TestParseDaemonAndRepo_ProvidersExampleAndExtensions(t *testing.T) {
 			t.Errorf("expected daemon config error for %q", repl[1])
 		}
 	}
-	if dCfg, err := ParseDaemonConfig([]byte(exampleDaemonYAML + "\nx-owner: \"platform\"\nx-meta:\n  tier: 2\nx-empty: null\n")); err != nil || dCfg.Extensions["x-owner"] != "platform" {
-		t.Fatalf("daemon ^x- failed: %v", err)
+	if dCfg, err := ParseDaemonConfig([]byte(exampleDaemonYAML + "\nx-owner: \"platform\"\nx-meta:\n  1: intkey\nx-empty: null\n")); err != nil || dCfg.Extensions["x-owner"] != "platform" || func() error { _, e := json.Marshal(dCfg); return e }() != nil {
+		t.Fatalf("daemon ^x-/json failed: %v", err)
 	}
-	if rCfg, err := ParseRepoConfig([]byte("x-lvl: &lvl high\nx-team: \"core\"\nversion: 1\nreview:\n  send_back:\n    level: *lvl\n  max_rounds: 2\n")); err != nil || rCfg.Review.SendBack.Level != "high" || rCfg.Extensions["x-team"] != "core" {
-		t.Fatalf("repo ^x- anchor failed: %v", err)
+	if rCfg, err := ParseRepoConfig([]byte("x-lvl: &lvl high\nx-team: \"core\"\nx-intmap:\n  1: ok\nversion: 1\nreview:\n  send_back:\n    level: *lvl\n  max_rounds: 2\n")); err != nil || rCfg.Review.SendBack.Level != "high" || rCfg.Extensions["x-team"] != "core" || func() error { _, e := json.Marshal(rCfg); return e }() != nil {
+		t.Fatalf("repo ^x-/json failed: %v", err)
 	}
 	if onlyExt, err := ParseRepoConfig([]byte("x-owner: secops\n")); err != nil || onlyExt.Version != 1 || onlyExt.Extensions["x-owner"] != "secops" {
 		t.Fatalf("only ^x- repo failed: %v", err)
 	}
-	for _, bad := range []string{"version: 1\nreview:\n  x-nested: true\n", "x-: 1\nversion: 1\n", "\"x-  \": 1\nversion: 1\n", "x-dup: 1\nx-dup: 2\nversion: 1\n", "x-ok: 1\nunknown_key: 2\nversion: 1\n", "- a\n- b\n"} {
+	bomb := "x-a: &a [1,1,1,1,1,1,1,1]\nx-b: &b [*a,*a,*a,*a,*a,*a,*a,*a]\nx-c: &c [*b,*b,*b,*b,*b,*b,*b,*b]\nx-d: &d [*c,*c,*c,*c,*c,*c,*c,*c]\nx-e: &e [*d,*d,*d,*d,*d,*d,*d,*d]\nversion: 1\nquality:\n  protected_paths: *e\n"
+	for _, bad := range []string{bomb, "version: 1\nreview:\n  x-nested: true\n", "x-: 1\nversion: 1\n", "\"x-  \": 1\nversion: 1\n", "x-dup: 1\nx-dup: 2\nversion: 1\n", "x-ok: 1\nunknown_key: 2\nversion: 1\n", "- a\n- b\n"} {
 		if _, err := ParseRepoConfig([]byte(bad)); err == nil {
-			t.Errorf("expected error for %q", bad)
+			t.Errorf("expected error for bad repo yaml")
 		}
 	}
-	if _, err := resolveNodeAliases(nil, 0); err != nil {
+	if _, err := resolveNodeAliases(nil, 0, nil); err != nil {
 		t.Fatalf("nil alias resolve failed: %v", err)
 	}
 }

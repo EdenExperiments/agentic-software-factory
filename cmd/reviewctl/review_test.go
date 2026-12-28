@@ -165,22 +165,17 @@ func TestReviewCmd_ConfigParityModelOverrideOpenRouterAndOllama(t *testing.T) {
 	mustWrite := func(rel, content string) string {
 		t.Helper()
 		p := filepath.Join(dir, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil || os.WriteFile(p, []byte(content), 0o600) != nil {
+			t.Fatalf("write %s failed", rel)
 		}
 		return p
 	}
 	mustWrite(filepath.Join("pkg", "billing.go"), "package billing\nfunc Div(a, b int) int { return a / b }\n")
 	diffFile := mustWrite("billing.diff", "diff --git a/pkg/billing.go b/pkg/billing.go\n--- a/pkg/billing.go\n+++ b/pkg/billing.go\n@@ -1,2 +1,2 @@\n package billing\n-func Div(a, b int) int { return 0 }\n+func Div(a, b int) int { return a / b }\n")
 	cfgFile := mustWrite("custom-factory.yml", "x-team: payments\nversion: 1\nreview:\n  send_back:\n    level: medium\n  concerns:\n    - name: billing\n      paths: [\"pkg/billing.go\"]\n      min_severity: critical\n")
-
 	runRev := func(extra ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer
-		args := append([]string{"review", "--repo-dir", dir, "--repo", "org/pay", "--diff", diffFile}, extra...)
-		return runCLI(args, &out, &errBuf), out.String(), errBuf.String()
+		return runCLI(append([]string{"review", "--repo-dir", dir, "--repo", "org/pay", "--diff", diffFile}, extra...), &out, &errBuf), out.String(), errBuf.String()
 	}
 
 	// 1. Dry-run honors --config concerns (critical tier) and top-level ^x- extension.
@@ -208,10 +203,8 @@ func TestReviewCmd_ConfigParityModelOverrideOpenRouterAndOllama(t *testing.T) {
 		var reqBody map[string]any
 		_ = json.Unmarshal(b, &reqBody)
 		mu.Lock()
-		if m, ok := reqBody["model"].(string); ok {
-			seenModels = append(seenModels, m)
-		}
-		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
+		m, _ := reqBody["model"].(string)
+		seenModels, seenAuths = append(seenModels, m), append(seenAuths, r.Header.Get("Authorization"))
 		mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		payload := `{"findings":[{"id":"F-1","finding_type":"defect","fingerprint":"div-zero:pkg/billing.go","lens":"correctness","severity":"medium","file":"pkg/billing.go","line":2,"title":"Div by zero","evidence":"unchecked b","evidence_quote":"func Div(a, b int) int { return a / b }","suggested_fix":"check b == 0"}]}`
@@ -245,4 +238,12 @@ func TestReviewCmd_ConfigParityModelOverrideOpenRouterAndOllama(t *testing.T) {
 		t.Fatalf("unexpected openrouter request: models=%v auths=%v", seenModels, seenAuths)
 	}
 	mu.Unlock()
+	if criticCfg, err := config.ParseRepoConfig([]byte("version: 1\nexecution:\n  lanes:\n    critic:\n      adapter: llm_direct\n      model: frontier\n      timeout: 5m\n")); err != nil {
+		t.Fatalf("ParseRepoConfig critic: %v", err)
+	} else {
+		req := buildCLIReviewRequest(reviewOptions{repoName: "org/pay", prNumber: 7, headRef: "abc"}, criticCfg, "abc", "", nil, "", "")
+		if got, same := reviewengine.ResolveCriticModel(req.WriterModel, req.CriticModel, req.CriticAltModel, map[string]bool{"anthropic": true, "openai": true}); got != "anthropic/claude-opus-4-6" || !same {
+			t.Fatalf("expected explicit same-family critic anthropic/claude-opus-4-6, got (%q,%v)", got, same)
+		}
+	}
 }

@@ -107,21 +107,13 @@ func ResolveProvidersFromEnv(getenv func(string) string, overrideBaseURL string)
 		}
 	}
 	if key := strings.TrimSpace(getenv("OPENROUTER_API_KEY")); key != "" {
-		out["openrouter"] = llmproxy.ProviderUpstreamConfig{
-			Protocol: config.ProviderProtocolOpenAIChat,
-			BaseURL:  pickBaseURL(overrideBaseURL, defaultOpenRouterBaseURL),
-			APIKey:   key,
-		}
+		out["openrouter"] = llmproxy.ProviderUpstreamConfig{Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, defaultOpenRouterBaseURL), APIKey: key}
 	}
 	if base := firstNonEmptyStr(getenv("OLLAMA_BASE_URL"), getenv("LOCAL_OLLAMA_BASE_URL")); base != "" {
-		out["local_ollama"] = llmproxy.ProviderUpstreamConfig{
-			Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, base), AuthMode: config.ProviderAuthModeNone,
-		}
+		out["local_ollama"] = llmproxy.ProviderUpstreamConfig{Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, base), AuthMode: config.ProviderAuthModeNone}
 	}
 	if base := firstNonEmptyStr(getenv("VLLM_BASE_URL"), getenv("LOCAL_VLLM_BASE_URL")); base != "" {
-		out["local_vllm"] = llmproxy.ProviderUpstreamConfig{
-			Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, base), AuthMode: config.ProviderAuthModeNone,
-		}
+		out["local_vllm"] = llmproxy.ProviderUpstreamConfig{Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, base), AuthMode: config.ProviderAuthModeNone}
 	}
 	return out
 }
@@ -134,22 +126,14 @@ func ResolveReviewProviders(getenv func(string) string, overrideBaseURL, modelOv
 		out = make(map[metering.Provider]llmproxy.ProviderUpstreamConfig)
 	}
 	provName, _, hasSlash := strings.Cut(strings.TrimSpace(modelOverride), "/")
-	if !hasSlash {
-		return out
-	}
 	name := strings.ToLower(strings.TrimSpace(provName))
-	prov := metering.Provider(name)
-	if _, exists := out[prov]; exists {
+	if !hasSlash || out[metering.Provider(name)].BaseURL != "" {
 		return out
 	}
 	if name == "local_ollama" || name == "ollama" {
-		out[prov] = llmproxy.ProviderUpstreamConfig{
-			Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, defaultLocalOllamaURL), AuthMode: config.ProviderAuthModeNone,
-		}
+		out[metering.Provider(name)] = llmproxy.ProviderUpstreamConfig{Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, defaultLocalOllamaURL), AuthMode: config.ProviderAuthModeNone}
 	} else if (name == "local_vllm" || name == "vllm") && strings.TrimSpace(overrideBaseURL) != "" {
-		out[prov] = llmproxy.ProviderUpstreamConfig{
-			Protocol: config.ProviderProtocolOpenAIChat, BaseURL: strings.TrimSpace(overrideBaseURL), AuthMode: config.ProviderAuthModeNone,
-		}
+		out[metering.Provider(name)] = llmproxy.ProviderUpstreamConfig{Protocol: config.ProviderProtocolOpenAIChat, BaseURL: strings.TrimSpace(overrideBaseURL), AuthMode: config.ProviderAuthModeNone}
 	}
 	return out
 }

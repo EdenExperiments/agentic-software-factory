@@ -587,10 +587,8 @@ func calculateUsageCost(
 
 func calculateUsageCostForProvider(
 	pricing *metering.PricingTable,
-	wireProvider metering.Provider,
-	namedProvider metering.Provider,
-	respModel string,
-	reqModel string,
+	wireProvider, namedProvider metering.Provider,
+	respModel, reqModel string,
 	raw metering.RawUsage,
 ) (core.LLMUsage, float64) {
 	norm := metering.NormalizeUsage(wireProvider, raw)
