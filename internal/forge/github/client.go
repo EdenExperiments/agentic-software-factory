@@ -113,6 +113,53 @@ func (c *Client) resolveURL(rawURL string) string {
 	return c.baseURL + "/" + rawURL
 }
 
+type repoScopeCtxKey struct{}
+
+func withRepoScope(ctx context.Context, repo forge.RepoID) context.Context {
+	if isBlank(repo.Owner) || isBlank(repo.Name) {
+		return ctx
+	}
+	return context.WithValue(ctx, repoScopeCtxKey{}, repo)
+}
+
+func extractRepoFromAPIURL(rawURL string) (forge.RepoID, bool) {
+	pathStr := rawURL
+	if strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://") {
+		parsed, err := url.Parse(rawURL)
+		if err != nil {
+			return forge.RepoID{}, false
+		}
+		pathStr = parsed.EscapedPath()
+	} else if idx := strings.IndexByte(pathStr, '?'); idx >= 0 {
+		pathStr = pathStr[:idx]
+	}
+	rest, ok := strings.CutPrefix(strings.TrimPrefix(pathStr, "/"), "repos/")
+	parts := strings.SplitN(rest, "/", 3)
+	if !ok || len(parts) < 2 {
+		return forge.RepoID{}, false
+	}
+	owner, err1 := url.PathUnescape(parts[0])
+	name, err2 := url.PathUnescape(parts[1])
+	if err1 != nil || err2 != nil || isBlank(owner) || isBlank(name) {
+		return forge.RepoID{}, false
+	}
+	return forge.RepoID{Owner: owner, Name: name}, true
+}
+
+func (c *Client) resolveRequestAuth(ctx context.Context, rawURL string) (string, int64, error) {
+	if rtp, ok := c.auth.(RepoTokenProvider); ok {
+		repo, hasRepo := ctx.Value(repoScopeCtxKey{}).(forge.RepoID)
+		if !hasRepo || isBlank(repo.Owner) || isBlank(repo.Name) {
+			repo, hasRepo = extractRepoFromAPIURL(rawURL)
+		}
+		if hasRepo {
+			return rtp.TokenForRepo(ctx, repo)
+		}
+	}
+	cred, err := c.auth.Token(ctx)
+	return cred, c.auth.InstallationID(), err
+}
+
 func (c *Client) doRequest(
 	ctx context.Context,
 	method string,
@@ -121,15 +168,15 @@ func (c *Client) doRequest(
 	headers map[string]string,
 	mutating bool,
 ) (*http.Response, error) {
-	if mutating && c.throttler != nil {
-		if err := c.throttler.Wait(ctx, c.auth.InstallationID()); err != nil {
-			return nil, fmt.Errorf("write throttler wait: %w", err)
-		}
-	}
-
-	cred, err := c.auth.Token(ctx)
+	cred, instID, err := c.resolveRequestAuth(ctx, rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("resolve github credential: %w", err)
+	}
+
+	if mutating && c.throttler != nil {
+		if err := c.throttler.Wait(ctx, instID); err != nil {
+			return nil, fmt.Errorf("write throttler wait: %w", err)
+		}
 	}
 
 	bodyReader, hasBody, err := encodeRequestBody(reqBody)
@@ -152,7 +199,7 @@ func (c *Client) doRequest(
 		return nil, fmt.Errorf("execute github request: %w", sanitizeHTTPClientError(err))
 	}
 
-	c.recordRateLimitHint(resp)
+	c.recordRateLimitHint(resp, instID)
 	return resp, nil
 }
 
@@ -180,7 +227,7 @@ func applyStandardHeaders(req *http.Request, cred string, hasBody bool, extra ma
 	}
 }
 
-func (c *Client) recordRateLimitHint(resp *http.Response) {
+func (c *Client) recordRateLimitHint(resp *http.Response, instID int64) {
 	if c.throttler == nil {
 		return
 	}
@@ -190,7 +237,7 @@ func (c *Client) recordRateLimitHint(resp *http.Response) {
 		return
 	}
 	if d, ok := ParseRetryAfter(resp.Header.Get("Retry-After"), c.clock.Now().UTC()); ok {
-		c.throttler.RecordRetryAfter(c.auth.InstallationID(), d)
+		c.throttler.RecordRetryAfter(instID, d)
 	}
 }
 
@@ -489,7 +536,7 @@ func (c *Client) MarkPRReadyForReview(ctx context.Context, repo forge.RepoID, nu
 			pullRequest { id isDraft }
 		}
 	}`
-	return c.doGraphQL(ctx, mutation, map[string]any{"id": nodeID}, nil, true)
+	return c.doGraphQL(withRepoScope(ctx, repo), mutation, map[string]any{"id": nodeID}, nil, true)
 }
 
 // ClosePullRequest closes a pull request.
@@ -546,8 +593,16 @@ func (c *Client) ListPRReviewCommentsConditional(
 	)
 }
 
+const (
+	reviewMarkerComment   = "<!-- factory-review:v1 -->"
+	labelChangesRequested = "factory:changes-requested"
+	labelReviewApproved   = "factory:review-approved"
+)
+
 // SubmitPRReview submits a pull request review, falling back to folding inline
-// comments into the summary body when GitHub returns 422.
+// comments into the summary body when GitHub returns 422, or falling back to an
+// idempotent <!-- factory-review:v1 --> PR comment + label when GitHub rejects
+// self-review (REQUEST_CHANGES/APPROVE on a PAT-authored PR) in PAT mode.
 func (c *Client) SubmitPRReview(ctx context.Context, repo forge.RepoID, number int64, input forge.PRReviewInput) (forge.Review, error) {
 	endpoint := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", url.PathEscape(repo.Owner), url.PathEscape(repo.Name), number)
 	payload := buildReviewPayload(input, true)
@@ -556,6 +611,9 @@ func (c *Client) SubmitPRReview(ctx context.Context, repo forge.RepoID, number i
 	_, _, err := c.doJSON(ctx, http.MethodPost, endpoint, payload, &created, nil, true)
 	if err == nil {
 		return created.toForge(number), nil
+	}
+	if c.auth.Mode().IsPAT() && isSelfReviewRejection(err) {
+		return c.submitPATSelfReviewFallback(ctx, repo, number, input)
 	}
 
 	if !isStatus(err, http.StatusUnprocessableEntity) || len(input.Comments) == 0 {
@@ -568,9 +626,50 @@ func (c *Client) SubmitPRReview(ctx context.Context, repo forge.RepoID, number i
 
 	var retried ghReview
 	if _, _, retryErr := c.doJSON(ctx, http.MethodPost, endpoint, buildReviewPayload(fallback, false), &retried, nil, true); retryErr != nil {
+		if c.auth.Mode().IsPAT() && isSelfReviewRejection(retryErr) {
+			return c.submitPATSelfReviewFallback(ctx, repo, number, input)
+		}
 		return forge.Review{}, retryErr
 	}
 	return retried.toForge(number), nil
+}
+
+func isSelfReviewRejection(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	return strings.Contains(strings.ToLower(apiErr.Message+" "+apiErr.Body), "own pull request")
+}
+
+func (c *Client) submitPATSelfReviewFallback(ctx context.Context, repo forge.RepoID, number int64, input forge.PRReviewInput) (forge.Review, error) {
+	body := input.Body
+	if len(input.Comments) > 0 {
+		body = foldInlineComments(body, input.Comments)
+	}
+	event := strings.ToUpper(strings.TrimSpace(input.Event))
+	note := fmt.Sprintf("_PAT self-review fallback (`%s`): GitHub disallows reviewing your own PR with a single PAT._", event)
+	if !isBlank(body) {
+		note = strings.TrimRight(body, "\n") + "\n\n" + note
+	}
+	cm, err := c.UpsertMarkerComment(ctx, repo, number, reviewMarkerComment, note)
+	if err != nil {
+		return forge.Review{}, fmt.Errorf("pat self-review fallback comment: %w", err)
+	}
+	addLbl, remLbl, state := "", "", "COMMENTED"
+	switch event {
+	case "REQUEST_CHANGES":
+		addLbl, remLbl, state = labelChangesRequested, labelReviewApproved, "CHANGES_REQUESTED"
+	case "APPROVE":
+		addLbl, remLbl, state = labelReviewApproved, labelChangesRequested, "APPROVED"
+	}
+	if addLbl != "" {
+		if err := c.AddLabels(ctx, repo, number, []string{addLbl}); err != nil {
+			return forge.Review{}, fmt.Errorf("pat self-review fallback add label: %w", err)
+		}
+		_ = c.RemoveLabel(ctx, repo, number, remLbl)
+	}
+	return forge.Review{ID: cm.ID, PRNumber: number, Author: cm.Author, State: state, Body: cm.Body, CommitID: input.CommitID, SubmittedAt: cm.UpdatedAt, HTMLURL: cm.HTMLURL}, nil
 }
 
 func buildReviewPayload(input forge.PRReviewInput, includeComments bool) map[string]any {

@@ -21,9 +21,16 @@ const (
 	defaultCompletedBackoff   = 60 * time.Second
 )
 
+// RepoPollIntervals defines per-repository active and idle polling intervals.
+type RepoPollIntervals struct {
+	Active time.Duration
+	Idle   time.Duration
+}
+
 // PollerConfig configures the 3+1 static-URL conditional poller.
 type PollerConfig struct {
 	Repos              []forge.RepoID
+	RepoIntervals      map[forge.RepoID]RepoPollIntervals
 	Client             ForgePollerClient
 	ETagCache          ETagCacheStore
 	ProcessedEvents    ProcessedEventStore
@@ -44,6 +51,7 @@ type PollerConfig struct {
 // Poller runs the 3+1 static-URL conditional polling streams for enrolled repositories.
 type Poller struct {
 	repos              []forge.RepoID
+	repoIntervals      map[string]RepoPollIntervals
 	client             ForgePollerClient
 	etagCache          ETagCacheStore
 	processedEvents    ProcessedEventStore
@@ -72,8 +80,17 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 	if cfg.Sink == nil {
 		return nil, errors.New("ingress poller: event sink is required")
 	}
+	repoIntervals := make(map[string]RepoPollIntervals, len(cfg.RepoIntervals))
+	for repo, iv := range cfg.RepoIntervals {
+		key := strings.ToLower(strings.TrimSpace(repo.String()))
+		if key == "" || key == "/" {
+			continue
+		}
+		repoIntervals[key] = iv
+	}
 	p := &Poller{
 		repos:              append([]forge.RepoID(nil), cfg.Repos...),
+		repoIntervals:      repoIntervals,
 		client:             cfg.Client,
 		etagCache:          cfg.ETagCache,
 		processedEvents:    cfg.ProcessedEvents,
@@ -156,7 +173,7 @@ func (p *Poller) runRepoLoop(ctx context.Context, repo forge.RepoID) {
 			p.onPollError(repo, err)
 		}
 		if nextInterval <= 0 {
-			nextInterval = p.idlePollInterval
+			nextInterval = p.idleIntervalFor(repo)
 		}
 		wait := p.jitterFn(nextInterval)
 		if wait <= 0 {
@@ -208,22 +225,35 @@ func (p *Poller) PollRepoOnce(ctx context.Context, repo forge.RepoID) (time.Dura
 	return p.computeNextInterval(ctx, repo, activeCount, maxHintSeconds), nil
 }
 
+func (p *Poller) activeIntervalFor(repo forge.RepoID) time.Duration {
+	if iv, ok := p.repoIntervals[strings.ToLower(strings.TrimSpace(repo.String()))]; ok && iv.Active > 0 {
+		return iv.Active
+	}
+	return p.activePollInterval
+}
+
+func (p *Poller) idleIntervalFor(repo forge.RepoID) time.Duration {
+	if iv, ok := p.repoIntervals[strings.ToLower(strings.TrimSpace(repo.String()))]; ok && iv.Idle > 0 {
+		return iv.Idle
+	}
+	return p.idlePollInterval
+}
+
 func (p *Poller) errorInterval(repo forge.RepoID, err error) time.Duration {
-	base := p.idlePollInterval
+	base := p.idleIntervalFor(repo)
 	var raErr RetryAfterError
 	if errors.As(err, &raErr) {
 		if d := raErr.RetryAfter(); d > base {
 			return d
 		}
 	}
-	_ = repo
 	return base
 }
 
 func (p *Poller) computeNextInterval(ctx context.Context, repo forge.RepoID, activeCount int, hintSeconds int) time.Duration {
-	interval := p.idlePollInterval
+	interval := p.idleIntervalFor(repo)
 	if activeCount > 0 || p.hasBlockedTasks(ctx, repo) {
-		interval = p.activePollInterval
+		interval = p.activeIntervalFor(repo)
 	}
 	if hintSeconds > 0 {
 		hint := time.Duration(hintSeconds) * time.Second

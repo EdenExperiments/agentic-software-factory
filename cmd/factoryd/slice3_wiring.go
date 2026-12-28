@@ -32,6 +32,7 @@ import (
 type reviewStack struct {
 	svc       *reviewservice.Service
 	riverHost *durable.RiverHost
+	enqueuer  reviewservice.PathAEnqueuer
 	storeMode string
 }
 
@@ -45,12 +46,15 @@ type reviewStackInput struct {
 	Redactor                *secretclassifier.Classifier
 	Logger                  *slog.Logger
 	UseCommitStatusFallback bool
+	FactoryBotLogins        []string
+	PathAEnqueuer           reviewservice.PathAEnqueuer
 }
 
 // buildReviewServiceStack constructs the Tier-2 reviewservice (Postgres-backed
-// review_role + review.river_* host when ReviewPool is present, or in-memory
-// store for dry-run / single-DB dev mode). cmd/factoryd is the sole composition
-// root allowed to import both internal/factory and internal/reviewservice.
+// review_role + review.river_* host and RiverPathAEnqueuer when ReviewPool is
+// present, or in-memory store for dry-run / single-DB dev mode). cmd/factoryd
+// is the sole composition root allowed to import both internal/factory and
+// internal/reviewservice.
 func buildReviewServiceStack(in reviewStackInput) (*reviewStack, error) {
 	var (
 		store     reviewservice.Store
@@ -68,17 +72,24 @@ func buildReviewServiceStack(in reviewStackInput) (*reviewStack, error) {
 		storeMode = "memory"
 	}
 
+	botLogins := in.FactoryBotLogins
+	if len(botLogins) == 0 {
+		botLogins = []string{"factory-bot[bot]"}
+	}
+
 	svc, err := reviewservice.NewService(reviewservice.ServiceConfig{
 		Store:                   store,
 		LLM:                     in.LLM,
 		Forge:                   in.Forge,
 		Tracker:                 in.Tracker,
 		Budget:                  in.Budget,
+		Enqueuer:                in.PathAEnqueuer,
 		Redactor:                in.Redactor,
 		Logger:                  in.Logger,
 		AllowPublicRepos:        in.DaemonCfg.GitHub.AllowPublicRepos,
 		PathARuntime:            in.DaemonCfg.Sandbox.PathARuntime,
 		UseCommitStatusFallback: in.UseCommitStatusFallback,
+		FactoryBotLogins:        botLogins,
 		MaxCostUSDPerDay:        in.DaemonCfg.Budgets.DefaultRepoMaxCostUSDPerDay,
 		ReservationTTL:          in.DaemonCfg.Budgets.ReservationTTL.Std(),
 	})
@@ -86,7 +97,10 @@ func buildReviewServiceStack(in reviewStackInput) (*reviewStack, error) {
 		return nil, fmt.Errorf("init review service: %w", err)
 	}
 
-	var reviewHost *durable.RiverHost
+	var (
+		reviewHost *durable.RiverHost
+		enqueuer   = in.PathAEnqueuer
+	)
 	if in.ReviewPool != nil {
 		host, err := reviewservice.NewReviewRiverHost(in.ReviewPool, durable.RiverHostConfig{
 			Schema:      durable.SchemaReview,
@@ -97,13 +111,76 @@ func buildReviewServiceStack(in reviewStackInput) (*reviewStack, error) {
 			return nil, fmt.Errorf("init review river host: %w", err)
 		}
 		reviewHost = host
+		if enqueuer == nil {
+			riverEnq, err := reviewservice.NewRiverPathAEnqueuer(host)
+			if err != nil {
+				return nil, fmt.Errorf("init river Path A enqueuer: %w", err)
+			}
+			enqueuer = riverEnq
+			svc.SetEnqueuer(enqueuer)
+		}
 	}
 
 	return &reviewStack{
 		svc:       svc,
 		riverHost: reviewHost,
+		enqueuer:  enqueuer,
 		storeMode: storeMode,
 	}, nil
+}
+
+type fanOutEventSink struct {
+	factorySink    ingress.EventSink
+	factoryTracker ingress.TrackerStateReader
+	reviewSink     ingress.EventSink
+}
+
+func buildIngressEventSink(factorySvc *factory.Service, extraReviewSinks ...ingress.EventSink) ingress.EventSink {
+	var reviewSink ingress.EventSink
+	for _, s := range extraReviewSinks {
+		if s != nil {
+			reviewSink = s
+			break
+		}
+	}
+	if reviewSink == nil {
+		if factorySvc == nil {
+			return nil
+		}
+		return factorySvc
+	}
+	sink := &fanOutEventSink{reviewSink: reviewSink}
+	if factorySvc != nil {
+		sink.factorySink, sink.factoryTracker = factorySvc, factorySvc
+	}
+	return sink
+}
+
+func (f *fanOutEventSink) Emit(ctx context.Context, event ingress.DomainEvent) error {
+	var err1, err2 error
+	if f.factorySink != nil {
+		err1 = f.factorySink.Emit(ctx, event)
+	}
+	if f.reviewSink != nil && f.shouldForwardToReview(ctx, event) {
+		err2 = f.reviewSink.Emit(ctx, event)
+	}
+	return errors.Join(err1, err2)
+}
+
+func (f *fanOutEventSink) shouldForwardToReview(ctx context.Context, event ingress.DomainEvent) bool {
+	if event.Type == ingress.EventIssueCommentCreated || event.Type == ingress.EventIssueCommentEdited ||
+		event.Type == ingress.EventPullRequestReviewCommentAdded || event.Type == ingress.EventPullRequestReviewSubmitted {
+		return true
+	}
+	if event.Type != ingress.EventPullRequestOpened && event.Type != ingress.EventPullRequestSynchronize && event.Type != ingress.EventPullRequestLabeled {
+		return false
+	}
+	if f.factoryTracker != nil && event.PRNumber > 0 {
+		if tracked, err := f.factoryTracker.IsTrackedPR(ctx, event.Repo, event.PRNumber); err == nil && tracked {
+			return false
+		}
+	}
+	return true
 }
 
 // buildPrePushReviewer constructs the factory/review pre-push Path B coordinator

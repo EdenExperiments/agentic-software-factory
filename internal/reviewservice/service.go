@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
+	"github.com/EdenExperiments/agentic-software-factory/internal/ingress"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/reviewengine"
@@ -29,6 +31,7 @@ type Service struct {
 	forge                   forge.GitForgePort
 	tracker                 forge.WorkTrackerPort
 	budget                  core.BudgetPort
+	enqueuerMu              sync.RWMutex
 	enqueuer                PathAEnqueuer
 	defaultSnapshotReader   reviewengine.FileSnapshotReader
 	snapshotReaderFactory   SnapshotReaderFactory
@@ -229,16 +232,135 @@ func (s *Service) persistOrLoadVerdict(
 	return verdict, nil
 }
 
+// SetEnqueuer binds the PathAEnqueuer used to schedule Path A PR reviews onto review.river_*.
+func (s *Service) SetEnqueuer(enqueuer PathAEnqueuer) {
+	if s != nil {
+		s.enqueuerMu.Lock()
+		s.enqueuer = enqueuer
+		s.enqueuerMu.Unlock()
+	}
+}
+
+func (s *Service) getEnqueuer() PathAEnqueuer {
+	s.enqueuerMu.RLock()
+	defer s.enqueuerMu.RUnlock()
+	return s.enqueuer
+}
+
 // EnqueuePathA submits a non-factory PR review request to review.river_*.
 func (s *Service) EnqueuePathA(ctx context.Context, req PathAReviewRequest) (int64, error) {
-	if s.enqueuer == nil {
+	enq := s.getEnqueuer()
+	if enq == nil {
 		return 0, errors.New("reviewservice: PathAEnqueuer is not configured")
 	}
 	if err := validatePathARequest(req); err != nil {
 		return 0, err
 	}
-	return s.enqueuer.EnqueuePathAReview(ctx, req)
+	return enq.EnqueuePathAReview(ctx, req)
 }
+
+// Emit implements ingress.EventSink for Path A PR review triggers and review-rating: feedback.
+func (s *Service) Emit(ctx context.Context, event ingress.DomainEvent) error {
+	if s == nil {
+		return errors.New("reviewservice: service is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if event.Type == ingress.EventPullRequestOpened || event.Type == ingress.EventPullRequestSynchronize || event.Type == ingress.EventPullRequestLabeled {
+		return s.handlePathAPREvent(ctx, event)
+	}
+	if event.Type == ingress.EventIssueCommentCreated || event.Type == ingress.EventIssueCommentEdited ||
+		event.Type == ingress.EventPullRequestReviewCommentAdded || event.Type == ingress.EventPullRequestReviewSubmitted {
+		return s.handleReviewRatingEvent(ctx, event)
+	}
+	return nil
+}
+
+func (s *Service) handlePathAPREvent(ctx context.Context, event ingress.DomainEvent) error {
+	req, ok := s.buildPathARequestFromEvent(event)
+	if !ok {
+		return nil
+	}
+	if s.getEnqueuer() != nil {
+		_, err := s.EnqueuePathA(ctx, req)
+		return err
+	}
+	if s.engine == nil && s.llm == nil {
+		return nil
+	}
+	if _, err := s.ReviewPathA(ctx, req); err != nil && !isNonRetryableReviewError(err) {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) buildPathARequestFromEvent(event ingress.DomainEvent) (PathAReviewRequest, bool) {
+	if event.PRNumber <= 0 || (event.PullRequest != nil && isFactoryAuthoredPR(*event.PullRequest, s.factoryBotLogins)) {
+		return PathAReviewRequest{}, false
+	}
+	if event.Type == ingress.EventPullRequestLabeled {
+		optIn := firstNonEmpty(s.defaultRepoConfig.Review.ExternalPRs.OptInLabel, DefaultOptInLabel)
+		if lbl := strings.TrimSpace(event.Label); lbl != "" && !strings.EqualFold(lbl, optIn) {
+			return PathAReviewRequest{}, false
+		}
+	}
+	var prHead, prBase string
+	if event.PullRequest != nil {
+		prHead, prBase = strings.TrimSpace(event.PullRequest.HeadSHA), strings.TrimSpace(event.PullRequest.BaseSHA)
+	}
+	return PathAReviewRequest{Repo: event.Repo, PRNumber: event.PRNumber, HeadSHA: firstNonEmpty(event.HeadSHA, prHead), BaseSHA: prBase, TriggerActor: strings.TrimSpace(event.Actor.Login)}, true
+}
+
+func (s *Service) handleReviewRatingEvent(ctx context.Context, event ingress.DomainEvent) error {
+	if strings.Contains(event.CommentBody, ReviewMarker) || isFactoryAuthoredPR(forge.PullRequest{Author: event.Actor}, s.factoryBotLogins) || len(reviewengine.ParseReviewRatings(event.CommentBody)) == 0 {
+		return nil
+	}
+	prNum := event.PRNumber
+	if prNum <= 0 {
+		prNum = event.IssueNumber
+	}
+	rater := strings.TrimSpace(event.Actor.Login)
+	if prNum <= 0 || rater == "" {
+		return nil
+	}
+	headSHA, ok, err := s.resolveFeedbackHeadSHA(ctx, event, prNum)
+	if err != nil || !ok {
+		return err
+	}
+	ref := event.ID
+	if event.CommentID > 0 {
+		ref = fmt.Sprintf("comment-%d", event.CommentID)
+	}
+	if _, err := s.IngestFeedbackComment(ctx, event.Repo, prNum, headSHA, rater, ref, event.CommentBody); err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) resolveFeedbackHeadSHA(ctx context.Context, event ingress.DomainEvent, prNum int64) (string, bool, error) {
+	sha := strings.TrimSpace(event.HeadSHA)
+	if sha == "" && event.Comment != nil {
+		sha = strings.TrimSpace(event.Comment.CommitID)
+	}
+	if sha == "" && event.PullRequest != nil {
+		sha = strings.TrimSpace(event.PullRequest.HeadSHA)
+	}
+	if sha != "" || s.forge == nil {
+		return sha, sha != "", nil
+	}
+	pr, err := s.forge.GetPullRequest(ctx, event.Repo, prNum)
+	if err != nil {
+		if isHTTPStatus(err, 404) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("resolve PR #%d head_sha for review-rating: %w", prNum, err)
+	}
+	sha = strings.TrimSpace(pr.HeadSHA)
+	return sha, sha != "", nil
+}
+
+var _ ingress.EventSink = (*Service)(nil)
 
 // ReviewPathA executes a Path A non-factory PR review: loop prevention,
 // trust_policy (>= write), public-repo fail-closed guard, idempotency check,

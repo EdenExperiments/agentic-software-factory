@@ -313,6 +313,7 @@ type EnrolledRepoConfig struct {
 	Owner              string   `yaml:"owner"`
 	Name               string   `yaml:"name"`
 	Enabled            bool     `yaml:"enabled"`
+	InstallationID     int64    `yaml:"installation_id,omitempty"`
 	MaxCostUSDPerDay   float64  `yaml:"max_cost_usd_per_day"`
 	ActivePollInterval Duration `yaml:"active_poll_interval"`
 	IdlePollInterval   Duration `yaml:"idle_poll_interval"`

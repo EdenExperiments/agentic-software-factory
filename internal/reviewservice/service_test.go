@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/codeintel"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
+	"github.com/EdenExperiments/agentic-software-factory/internal/ingress"
 	"github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
@@ -465,5 +467,85 @@ func TestService_PathB_DefaultEngineWithLLMAndSnapshotReader(t *testing.T) {
 	}
 	if llm.calls.Load() == 0 || len(verdict.Findings) != 1 || verdict.OverallSeverity != reviewengine.SeverityHigh {
 		t.Fatalf("unexpected verdict from default engine: calls=%d verdict=%+v", llm.calls.Load(), verdict)
+	}
+}
+
+type recordingPathAEnqueuer struct {
+	mu   sync.Mutex
+	reqs []reviewservice.PathAReviewRequest
+}
+
+func (e *recordingPathAEnqueuer) EnqueuePathAReview(_ context.Context, req reviewservice.PathAReviewRequest) (int64, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reqs = append(e.reqs, req)
+	return int64(len(e.reqs)), nil
+}
+
+func TestService_Emit_PathAPREventsRatingsAndPATSelfReview(t *testing.T) {
+	t.Parallel()
+	ctx, repo, ff := context.Background(), forge.RepoID{Owner: "acme", Name: "app"}, fake.New()
+	ff.SeedRepository(forge.Repository{ID: repo, FullName: repo.String(), DefaultBranch: "main", Private: true, Visibility: forge.VisibilityPrivate})
+	ff.SetUserPermission(repo, "alice", forge.PermissionWrite)
+	pr := ff.SeedPullRequest(repo, forge.PullRequest{Number: 42, Title: "External PR", State: "open", HeadRef: "feat/ext", HeadSHA: "head42abc", BaseRef: "main", BaseSHA: "base42abc", Author: forge.User{Login: "alice"}})
+	ff.SeedPRDiff(repo, pr.Number, sampleUnifiedDiff)
+
+	store, enq := reviewservice.NewMemoryStore(), &recordingPathAEnqueuer{}
+	svc, err := reviewservice.NewService(reviewservice.ServiceConfig{
+		Store: store, Engine: &stubEngine{verdict: sampleVerdict(reviewengine.ReviewModePROnly, reviewengine.DecisionApprove, reviewengine.SeverityLow, 0.05)},
+		Forge: ff, Tracker: ff, Clock: core.FixedClock{Time: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)}, FactoryBotLogins: []string{"factory-bot[bot]"},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	svc.SetEnqueuer(enq)
+	for _, ev := range []ingress.DomainEvent{
+		{ID: "e1", Type: ingress.EventPullRequestOpened, Repo: repo, PRNumber: 42, HeadSHA: "head42abc", Actor: forge.User{Login: "alice"}, PullRequest: &pr},
+		{ID: "e2", Type: ingress.EventPullRequestSynchronize, Repo: repo, PRNumber: 42, HeadSHA: "head42def", Actor: forge.User{Login: "alice"}},
+		{ID: "e3", Type: ingress.EventPullRequestLabeled, Repo: repo, PRNumber: 42, HeadSHA: "head42def", Label: reviewservice.DefaultOptInLabel, Actor: forge.User{Login: "maintainer"}},
+		{ID: "e4", Type: ingress.EventPullRequestLabeled, Repo: repo, PRNumber: 42, HeadSHA: "head42def", Label: "documentation", Actor: forge.User{Login: "maintainer"}},
+		{ID: "e5", Type: ingress.EventPullRequestOpened, Repo: repo, PRNumber: 99, HeadSHA: "botsha", Actor: forge.User{Login: "factory-bot[bot]"}, PullRequest: &forge.PullRequest{Number: 99, Author: forge.User{Login: "factory-bot[bot]"}}},
+	} {
+		if err := svc.Emit(ctx, ev); err != nil {
+			t.Fatalf("Emit(%s): %v", ev.ID, err)
+		}
+	}
+	if len(enq.reqs) != 3 || enq.reqs[0].BaseSHA != "base42abc" || enq.reqs[2].TriggerActor != "maintainer" {
+		t.Fatalf("unexpected enqueued requests: %+v", enq.reqs)
+	}
+	if _, err := svc.ReviewPathA(ctx, enq.reqs[0]); err != nil {
+		t.Fatalf("ReviewPathA: %v", err)
+	}
+	for _, ev := range []ingress.DomainEvent{
+		{ID: "r1", Type: ingress.EventIssueCommentCreated, Repo: repo, IssueNumber: 42, CommentID: 501, Actor: forge.User{Login: "alice"}, CommentBody: "Thanks!\nreview-rating: F-01 helpful"},
+		{ID: "r2", Type: ingress.EventIssueCommentCreated, Repo: repo, IssueNumber: 42, CommentID: 502, Actor: forge.User{Login: "alice"}, CommentBody: reviewservice.ReviewMarker + "\nreview-rating: F-02 false_positive"},
+		{ID: "r3", Type: ingress.EventIssueCommentCreated, Repo: repo, IssueNumber: 777, CommentID: 503, Actor: forge.User{Login: "alice"}, CommentBody: "review-rating: F-01 helpful"},
+	} {
+		if err := svc.Emit(ctx, ev); err != nil {
+			t.Fatalf("Emit(%s): %v", ev.ID, err)
+		}
+	}
+	prRec, ok, err := store.GetPRReviewByKey(ctx, reviewengine.PathAIdempotencyKey(repo.String(), 42, "head42abc"))
+	if err != nil || !ok {
+		t.Fatalf("GetPRReviewByKey: ok=%v err=%v", ok, err)
+	}
+	if ratings, err := store.ListFeedbackRatingsByReview(ctx, prRec.ReviewID); err != nil || len(ratings) != 1 || ratings[0].Rating != string(reviewengine.RatingUseful) || ratings[0].Fingerprint != "sec-hmac:internal/auth/token.go" {
+		t.Fatalf("unexpected feedback ratings: %+v err=%v", ratings, err)
+	}
+	pr2 := ff.SeedPullRequest(repo, forge.PullRequest{Number: 21, State: "open", HeadRef: "feat/pat", HeadSHA: "sha21", BaseRef: "main", Author: forge.User{Login: "dev-pat"}})
+	ff.SetFaultHook(fake.OpSubmitPRReview, func(context.Context, fake.Operation, forge.RepoID) error {
+		return fake.NewAPIError(422, "Review Can not request changes on your own pull request")
+	})
+	verdict := sampleVerdict(reviewengine.ReviewModePROnly, reviewengine.DecisionSendBack, reviewengine.SeverityHigh, 0.08)
+	verdict.IdempotencyKey = reviewengine.PathAIdempotencyKey(repo.String(), int(pr2.Number), pr2.HeadSHA)
+	res, err := reviewservice.NewReviewPublisher(reviewservice.PublisherConfig{Forge: ff, Tracker: ff, UseCommitStatusFallback: true}).PublishVerdict(ctx, repo, pr2.Number, pr2.HeadSHA, sampleUnifiedDiff, verdict)
+	if err != nil || !res.UsedCommitStatusFallback || !res.UsedSelfReviewFallback || res.SelfReviewLabel != reviewservice.LabelChangesRequested || res.MarkerCommentID == 0 || res.InlineCommentsPosted != 0 {
+		t.Fatalf("unexpected PAT fallback result: %+v err=%v", res, err)
+	}
+	if gotPR, err := ff.GetPullRequest(ctx, repo, pr2.Number); err != nil || !slices.Contains(gotPR.Labels, reviewservice.LabelChangesRequested) {
+		t.Fatalf("expected label %q on PR, got %v err=%v", reviewservice.LabelChangesRequested, gotPR.Labels, err)
+	}
+	if _, err := reviewservice.NewReviewPublisher(reviewservice.PublisherConfig{Forge: ff, Tracker: ff}).PublishVerdict(ctx, repo, pr2.Number, pr2.HeadSHA, sampleUnifiedDiff, verdict); err == nil {
+		t.Fatal("expected App mode PublishVerdict to fail closed on self-review 422")
 	}
 }

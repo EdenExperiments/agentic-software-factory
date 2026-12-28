@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 )
 
@@ -380,5 +381,119 @@ func TestAppAuthProvider_BlocksRedirectsAndPreventsJWTLeak(t *testing.T) {
 
 	if sinkHits.Load() != 0 {
 		t.Fatalf("cross-host redirect sink received %d requests (JWT leak!), want 0", sinkHits.Load())
+	}
+}
+
+func TestMultiOrgAppAuthProvider_AndPATSelfReviewFallback(t *testing.T) {
+	t.Parallel()
+	key, clk := generateTestRSAKey(t), &mutableClock{now: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
+	var lookupA, lookupB, tok101, tok202 atomic.Int32
+	var authByPath sync.Map
+	var commentBody string
+	var labelsAdded, labelsRemoved []string
+	exp := clk.Now().Add(time.Hour).Format(time.RFC3339)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /repos/org-a/repo-1/installation":
+			lookupA.Add(1)
+			_, _ = w.Write([]byte(`{"id":101}`))
+		case "GET /repos/org-b/repo-2/installation":
+			lookupB.Add(1)
+			_, _ = w.Write([]byte(`{"id":202}`))
+		case "POST /app/installations/101/access_tokens":
+			tok101.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok-org-a-101", "expires_at": exp})
+		case "POST /app/installations/202/access_tokens":
+			tok202.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok-org-b-202", "expires_at": exp})
+		case "POST /app/installations/42/access_tokens":
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "app-tok", "expires_at": exp})
+		case "GET /repos/org-a/repo-1", "GET /repos/org-b/repo-2":
+			authByPath.Store(r.URL.Path, r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"id":1,"default_branch":"main","private":true}`))
+		case "POST /graphql":
+			authByPath.Store("/graphql", r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"data":{"markPullRequestReadyForReview":{"pullRequest":{"id":"PR_1"}}}}`))
+		case "POST /repos/org/app/pulls/15/reviews":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message":"Unprocessable Entity","errors":["Review Can not request changes on your own pull request"]}`))
+		case "GET /repos/org/app/issues/15/comments":
+			_, _ = w.Write([]byte(`[]`))
+		case "POST /repos/org/app/issues/15/comments":
+			var p map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			commentBody = p["body"]
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 701, "body": commentBody})
+		case "POST /repos/org/app/issues/15/labels":
+			var p struct {
+				Labels []string `json:"labels"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			labelsAdded = append(labelsAdded, p.Labels...)
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/repos/org/app/issues/15/labels/") {
+				labelsRemoved = append(labelsRemoved, strings.TrimPrefix(r.URL.Path, "/repos/org/app/issues/15/labels/"))
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			http.Error(w, "unexpected "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	auth, err := NewMultiOrgAppAuthProvider(MultiOrgAppAuthConfig{AppID: 42, PrivateKey: key, BaseURL: srv.URL, Clock: clk, RepoInstallationIDs: map[string]int64{"org-b/repo-2": 202}})
+	if err != nil {
+		t.Fatalf("NewMultiOrgAppAuthProvider: %v", err)
+	}
+	client, _ := NewClient(ClientConfig{Auth: auth, BaseURL: srv.URL, Clock: clk})
+	ctx, repoA, repoB := context.Background(), forge.RepoID{Owner: "org-a", Name: "repo-1"}, forge.RepoID{Owner: "org-b", Name: "repo-2"}
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, gErr := client.GetRepository(ctx, repoA); gErr != nil {
+				t.Errorf("GetRepository(org-a): %v", gErr)
+			}
+		}()
+	}
+	wg.Wait()
+	if _, err := client.GetRepository(ctx, repoB); err != nil {
+		t.Fatalf("GetRepository(org-b): %v", err)
+	}
+	if err := client.MarkPRReadyForReview(ctx, repoA, 5, "PR_1"); err != nil {
+		t.Fatalf("MarkPRReadyForReview: %v", err)
+	}
+	if lookupA.Load() != 1 || lookupB.Load() != 0 || tok101.Load() != 1 || tok202.Load() != 1 {
+		t.Fatalf("counts lookupA=%d lookupB=%d tok101=%d tok202=%d", lookupA.Load(), lookupB.Load(), tok101.Load(), tok202.Load())
+	}
+	for path, want := range map[string]string{"/repos/org-a/repo-1": "Bearer tok-org-a-101", "/repos/org-b/repo-2": "Bearer tok-org-b-202", "/graphql": "Bearer tok-org-a-101"} {
+		if got, _ := authByPath.Load(path); got != want {
+			t.Fatalf("%s auth = %v, want %s", path, got, want)
+		}
+	}
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example.com/steal?jwt=canary_secret", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	redirAuth, _ := NewMultiOrgAppAuthProvider(MultiOrgAppAuthConfig{AppID: 7, PrivateKey: key, BaseURL: redirSrv.URL, Clock: core.FixedClock{Time: clk.Now()}})
+	if _, err := redirAuth.ResolveInstallationID(ctx, repoA); !errors.Is(err, ErrRedirectDisallowed) || strings.Contains(err.Error(), "canary_secret") {
+		t.Fatalf("expected sanitized ErrRedirectDisallowed, got %v", err)
+	}
+
+	// PAT self-review fallback posts marker comment + label; App mode fails closed.
+	in := forge.PRReviewInput{CommitID: "sha123", Event: "REQUEST_CHANGES", Body: "Blocking", Comments: []forge.InlineComment{{Path: "auth.go", Line: 12, Body: "Use hmac.Equal"}}}
+	rev, err := newTestClient(t, srv.URL, AuthModePAT).SubmitPRReview(ctx, forge.RepoID{Owner: "org", Name: "app"}, 15, in)
+	if err != nil || rev.ID != 701 || rev.State != "CHANGES_REQUESTED" || !strings.Contains(commentBody, reviewMarkerComment) || !strings.Contains(commentBody, "auth.go:12") {
+		t.Fatalf("PAT self-review fallback failed: rev=%+v err=%v body=%s", rev, err, commentBody)
+	}
+	if len(labelsAdded) != 1 || labelsAdded[0] != labelChangesRequested || len(labelsRemoved) != 1 || labelsRemoved[0] != labelReviewApproved {
+		t.Fatalf("unexpected labels added=%v removed=%v", labelsAdded, labelsRemoved)
+	}
+	if _, err := newTestClient(t, srv.URL, AuthModeApp).SubmitPRReview(ctx, forge.RepoID{Owner: "org", Name: "app"}, 15, in); err == nil {
+		t.Fatal("expected App mode to fail closed on 422 self-review error")
 	}
 }

@@ -3,15 +3,24 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,12 +34,17 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable/archive"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory/sweeps"
+	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	forgefake "github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
+	"github.com/EdenExperiments/agentic-software-factory/internal/forge/github"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
 	"github.com/EdenExperiments/agentic-software-factory/internal/ops"
+	"github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/reviewengine"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
 
@@ -328,10 +342,10 @@ func TestRunMigrateValidationErrors(t *testing.T) {
 func TestBuildGitHubAuth(t *testing.T) {
 	t.Run("pat mode fallback and missing token", func(t *testing.T) {
 		cfg := config.GitHubConfig{AuthMode: "pat"}
-		if _, err := buildGitHubAuth(cfg, func(string) string { return "" }); err == nil {
+		if _, err := buildGitHubAuth(cfg, nil, func(string) string { return "" }); err == nil {
 			t.Fatal("expected error when PAT env missing")
 		}
-		auth, err := buildGitHubAuth(cfg, func(k string) string {
+		auth, err := buildGitHubAuth(cfg, nil, func(k string) string {
 			if k == fallbackGitHubPATEnv {
 				return "synthetic-dev-cred"
 			}
@@ -346,8 +360,27 @@ func TestBuildGitHubAuth(t *testing.T) {
 		}
 	})
 
+	t.Run("multi-org app mode works without global installation env and honors per-repo overrides", func(t *testing.T) {
+		rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+		pemPath := filepath.Join(t.TempDir(), "app.pem")
+		_ = os.WriteFile(pemPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}), 0o600)
+		auth, err := buildGitHubAuth(config.GitHubConfig{AuthMode: "app", AppID: 99, PrivateKeyPath: pemPath}, []config.EnrolledRepoConfig{
+			{Owner: "org-a", Name: "repo-1", Enabled: true, InstallationID: 501}, {Owner: "org-b", Name: "repo-2", Enabled: true},
+		}, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("buildGitHubAuth multi-org app: %v", err)
+		}
+		rtp, ok := auth.(github.RepoTokenProvider)
+		if !ok {
+			t.Fatalf("expected RepoTokenProvider, got %T", auth)
+		}
+		if instID, err := rtp.ResolveInstallationID(context.Background(), forge.RepoID{Owner: "org-a", Name: "repo-1"}); err != nil || instID != 501 {
+			t.Fatalf("ResolveInstallationID(org-a/repo-1) = %d, err=%v; want 501", instID, err)
+		}
+	})
+
 	t.Run("unsupported auth mode", func(t *testing.T) {
-		if _, err := buildGitHubAuth(config.GitHubConfig{AuthMode: "oauth"}, func(string) string { return "" }); err == nil {
+		if _, err := buildGitHubAuth(config.GitHubConfig{AuthMode: "oauth"}, nil, func(string) string { return "" }); err == nil {
 			t.Fatal("expected error for unsupported auth_mode")
 		}
 	})
@@ -479,13 +512,21 @@ func TestURLAndPollHelpers(t *testing.T) {
 		t.Fatalf("ensureHTTPURL fallback = %q", got)
 	}
 
-	active, idle := resolvePollIntervals([]config.EnrolledRepoConfig{
+	intervals := resolveRepoPollIntervals([]config.EnrolledRepoConfig{
 		{Owner: "a", Name: "b", Enabled: false, ActivePollInterval: config.Duration(time.Second)},
 		{Owner: "c", Name: "d", Enabled: true, ActivePollInterval: config.Duration(15 * time.Second), IdlePollInterval: config.Duration(60 * time.Second)},
 		{Owner: "e", Name: "f", Enabled: true, ActivePollInterval: config.Duration(5 * time.Second), IdlePollInterval: config.Duration(30 * time.Second)},
 	})
-	if active != 5*time.Second || idle != 30*time.Second {
-		t.Fatalf("unexpected poll intervals: active=%v idle=%v", active, idle)
+	if len(intervals) != 2 {
+		t.Fatalf("expected 2 enabled repo intervals, got %+v", intervals)
+	}
+	cd := intervals[forge.RepoID{Owner: "c", Name: "d"}]
+	ef := intervals[forge.RepoID{Owner: "e", Name: "f"}]
+	if cd.Active != 15*time.Second || cd.Idle != 60*time.Second {
+		t.Fatalf("unexpected c/d poll intervals: %+v", cd)
+	}
+	if ef.Active != 5*time.Second || ef.Idle != 30*time.Second {
+		t.Fatalf("unexpected e/f poll intervals: %+v", ef)
 	}
 
 	repos := enabledEnrolledRepos([]config.EnrolledRepoConfig{
@@ -670,4 +711,95 @@ func TestLateEpisodeWorkerDelegation(t *testing.T) {
 	if strings.Contains(err.Error(), "not initialized") {
 		t.Fatalf("expected worker to delegate to bound service, got %v", err)
 	}
+}
+
+type capturePathAEnqueuer struct {
+	mu   sync.Mutex
+	reqs []reviewservice.PathAReviewRequest
+}
+
+func (e *capturePathAEnqueuer) EnqueuePathAReview(_ context.Context, req reviewservice.PathAReviewRequest) (int64, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reqs = append(e.reqs, req)
+	return int64(len(e.reqs)), nil
+}
+
+func TestOI2_ReviewStackWiresRiverPathAEnqueuerAndIngressFanOut(t *testing.T) {
+	t.Parallel()
+	ctx, env, classifier := context.Background(), newSmokeEndToEndEnv(t), secretclassifier.New()
+	env.cfg.GitHub.Webhook = config.WebhookConfig{Enabled: true, SecretEnv: "TEST_WH_SECRET", ListenAddr: "127.0.0.1:0"}
+
+	pgStack, err := buildReviewServiceStack(reviewStackInput{DaemonCfg: env.cfg, ReviewPool: newLazyTestPool(t), Forge: env.ff, Tracker: env.ff, Redactor: classifier, Logger: env.logger})
+	if err != nil || pgStack.storeMode != "postgres" || pgStack.riverHost == nil {
+		t.Fatalf("buildReviewServiceStack(postgres): stack=%+v err=%v", pgStack, err)
+	}
+	if _, ok := pgStack.enqueuer.(*reviewservice.RiverPathAEnqueuer); !ok {
+		t.Fatalf("expected *reviewservice.RiverPathAEnqueuer, got %T", pgStack.enqueuer)
+	}
+
+	trackedPR := int64(50)
+	_, _ = env.backend.UpsertTask(ctx, durable.Task{TaskID: "task-pr-50", Repo: env.repo.String(), IssueNumber: 5, Status: workflow.StateReadyForReview, PRNumber: &trackedPR, ClaimEpoch: 1})
+	enq, revStore := &capturePathAEnqueuer{}, reviewservice.NewMemoryStore()
+	revSvc, err := reviewservice.NewService(reviewservice.ServiceConfig{
+		Store: revStore, Engine: stubPathAEngine{}, Forge: env.ff, Tracker: env.ff, Enqueuer: enq, Redactor: classifier, Logger: env.logger, FactoryBotLogins: []string{"factory-bot[bot]"},
+	})
+	if err != nil {
+		t.Fatalf("reviewservice.NewService: %v", err)
+	}
+	if _, err := revSvc.Review(ctx, reviewengine.ReviewRequest{RepoFullName: env.repo.String(), PRNumber: 42, BaseSHA: "base-42", HeadSHA: "sha-42-open", Mode: reviewengine.ReviewModePROnly}); err != nil {
+		t.Fatalf("seed PR #42 review: %v", err)
+	}
+	poller, err := buildIngressPoller(env.cfg, env.ff, &liveOpsDeps{}, env.svc, env.logger, revSvc)
+	if err != nil {
+		t.Fatalf("buildIngressPoller: %v", err)
+	}
+	whSecret := "oi2-test-secret"
+	whSrv, err := buildOptionalWebhookServer(env.cfg, func(k string) string { return map[string]string{"TEST_WH_SECRET": whSecret}[k] }, &liveOpsDeps{}, env.svc, revSvc)
+	if err != nil || whSrv == nil {
+		t.Fatalf("buildOptionalWebhookServer: srv=%v err=%v", whSrv, err)
+	}
+
+	now := time.Now().UTC()
+	env.ff.SeedPullRequest(env.repo, forge.PullRequest{Number: 42, State: "open", HeadRef: "feat/ext", HeadSHA: "sha-42-open", BaseRef: "main", Author: forge.User{Login: "alice"}, CreatedAt: now, UpdatedAt: now})
+	env.ff.SeedPullRequest(env.repo, forge.PullRequest{Number: 50, State: "open", HeadRef: "feat/5", HeadSHA: "sha-50", BaseRef: "main", Author: forge.User{Login: "alice"}, CreatedAt: now, UpdatedAt: now})
+	if _, err := poller.PollRepoOnce(ctx, env.repo); err != nil {
+		t.Fatalf("PollRepoOnce: %v", err)
+	}
+	for _, wh := range [][3]string{
+		{"d-sync", "pull_request", `{"action":"synchronize","number":42,"repository":{"full_name":"your-org/your-repo"},"sender":{"id":77,"login":"alice"},"pull_request":{"id":42,"number":42,"state":"open","head":{"ref":"feat/ext","sha":"sha-42-sync"},"base":{"ref":"main","sha":"base-42"},"user":{"id":77,"login":"alice"}}}`},
+		{"d-lbl", "pull_request", `{"action":"labeled","number":42,"label":{"name":"factory:review"},"repository":{"full_name":"your-org/your-repo"},"sender":{"id":77,"login":"alice"},"pull_request":{"id":42,"number":42,"state":"open","head":{"ref":"feat/ext","sha":"sha-42-sync"},"base":{"ref":"main","sha":"base-42"},"user":{"id":77,"login":"alice"}}}`},
+		{"d-rate", "issue_comment", `{"action":"created","repository":{"full_name":"your-org/your-repo"},"sender":{"id":77,"login":"alice"},"issue":{"id":42,"number":42,"state":"open"},"comment":{"id":9001,"body":"review-rating: F-01 useful","user":{"id":77,"login":"alice"}}}`},
+	} {
+		mac := hmac.New(sha256.New, []byte(whSecret))
+		_, _ = mac.Write([]byte(wh[2]))
+		req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(wh[2]))
+		req.Header.Set("X-GitHub-Event", wh[1])
+		req.Header.Set("X-GitHub-Delivery", wh[0])
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		rec := httptest.NewRecorder()
+		whSrv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("webhook %s status=%d body=%s", wh[1], rec.Code, rec.Body.String())
+		}
+	}
+	if len(enq.reqs) != 3 || enq.reqs[0].HeadSHA != "sha-42-open" || enq.reqs[1].HeadSHA != "sha-42-sync" || enq.reqs[2].TriggerActor != "alice" {
+		t.Fatalf("unexpected enqueued Path A requests: %+v", enq.reqs)
+	}
+	prRec, ok, err := revStore.GetPRReviewByKey(ctx, reviewengine.PathAIdempotencyKey(env.repo.String(), 42, "sha-42-open"))
+	if err != nil || !ok {
+		t.Fatalf("GetPRReviewByKey: ok=%v err=%v", ok, err)
+	}
+	if ratings, err := revStore.ListFeedbackRatingsByReview(ctx, prRec.ReviewID); err != nil || len(ratings) != 1 || ratings[0].Rating != string(reviewengine.RatingUseful) || ratings[0].Rater != "alice" {
+		t.Fatalf("unexpected webhook feedback ratings: %+v err=%v", ratings, err)
+	}
+}
+
+type stubPathAEngine struct{}
+
+func (stubPathAEngine) Review(_ context.Context, req reviewengine.ReviewRequest) (reviewengine.ReviewVerdict, error) {
+	return reviewengine.ReviewVerdict{
+		SchemaVersion: reviewengine.SchemaVersion, Mode: req.Mode, OverallSeverity: reviewengine.SeverityLow, Decision: reviewengine.DecisionApprove,
+		Findings: []reviewengine.Finding{{ID: "F-01", Fingerprint: "fp-oi2-1", Lens: reviewengine.LensCorrectness, Severity: reviewengine.SeverityLow, File: "main.go", Line: 10, Title: "Sample"}},
+	}, nil
 }
