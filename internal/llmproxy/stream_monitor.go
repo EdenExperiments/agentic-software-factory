@@ -582,16 +582,33 @@ func calculateUsageCost(
 	reqModel string,
 	raw metering.RawUsage,
 ) (core.LLMUsage, float64) {
-	norm := metering.NormalizeUsage(provider, raw)
+	return calculateUsageCostForProvider(pricing, provider, provider, respModel, reqModel, raw)
+}
+
+func calculateUsageCostForProvider(
+	pricing *metering.PricingTable,
+	wireProvider metering.Provider,
+	namedProvider metering.Provider,
+	respModel string,
+	reqModel string,
+	raw metering.RawUsage,
+) (core.LLMUsage, float64) {
+	norm := metering.NormalizeUsage(wireProvider, raw)
 	if pricing == nil {
 		return norm, 0
 	}
-	candidates := []string{respModel, reqModel}
-	for _, m := range candidates {
-		if strings.TrimSpace(m) == "" {
-			continue
+	candidates := make([]string, 0, 3)
+	if resp := strings.TrimSpace(respModel); resp != "" {
+		if named := strings.TrimSpace(string(namedProvider)); named != "" && !strings.HasPrefix(resp, named+"/") {
+			candidates = append(candidates, named+"/"+resp)
 		}
-		if u, cost, err := pricing.Calculate(m, provider, raw); err == nil {
+		candidates = append(candidates, resp)
+	}
+	if req := strings.TrimSpace(reqModel); req != "" {
+		candidates = append(candidates, req)
+	}
+	for _, m := range candidates {
+		if u, cost, err := pricing.Calculate(m, wireProvider, raw); err == nil {
 			return u, cost
 		}
 	}

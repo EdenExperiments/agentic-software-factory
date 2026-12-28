@@ -23,6 +23,7 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
 
 const (
@@ -42,37 +43,67 @@ const (
 	statusClientClosedRequest   = 499
 )
 
-// ProviderUpstreamConfig defines the upstream endpoint base URL and host-held
-// credential for a single LLM provider.
+// ProviderUpstreamConfig defines the upstream endpoint wire protocol, base URL,
+// and host-held authentication configuration for a single named LLM provider.
 type ProviderUpstreamConfig struct {
-	BaseURL string
-	APIKey  string
+	Protocol    config.ProviderProtocol
+	BaseURL     string
+	AuthMode    config.ProviderAuthMode
+	APIKey      string
+	TokenSource *RotatingTokenSource
 }
 
 // ProvidersFromDaemonConfig resolves configured providers from DaemonConfig
-// using getenv to read API key environment variables, skipping providers whose
-// key env var is unset so single-provider setups work without dummy keys.
+// (skipping unset api_key/oauth_rotating env vars, always keeping auth_mode: none).
 func ProvidersFromDaemonConfig(cfg config.LLMProxyConfig, getenv func(string) string) (map[metering.Provider]ProviderUpstreamConfig, error) {
 	if getenv == nil {
 		return nil, errors.New("getenv callback must not be nil")
 	}
 	out := make(map[metering.Provider]ProviderUpstreamConfig)
 	for rawName, pcfg := range cfg.Providers {
-		p := metering.Provider(strings.ToLower(strings.TrimSpace(rawName)))
-		if !p.IsValid() {
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		proto, ok := pcfg.EffectiveProtocol(name)
+		if !config.IsValidProviderName(name) || !ok {
 			return nil, fmt.Errorf("%w: %q", metering.ErrUnsupportedProvider, rawName)
 		}
 		baseURL := strings.TrimSpace(pcfg.BaseURL)
-		cred := strings.TrimSpace(getenv(pcfg.APIKeyEnv))
-		if baseURL == "" || len(cred) <= 0 {
+		if baseURL == "" {
 			continue
 		}
-		out[p] = ProviderUpstreamConfig{
-			BaseURL: baseURL,
-			APIKey:  cred,
+		if err := config.ValidateProviderBaseURL(baseURL); err != nil {
+			return nil, fmt.Errorf("provider %s invalid base_url: %w", name, err)
+		}
+		if up, ok, err := resolveEnvProvider(name, proto, pcfg.EffectiveAuthMode(), baseURL, pcfg.APIKeyEnv, getenv); err != nil {
+			return nil, err
+		} else if ok {
+			out[metering.Provider(name)] = up
 		}
 	}
 	return out, nil
+}
+
+func resolveEnvProvider(name string, proto config.ProviderProtocol, mode config.ProviderAuthMode, baseURL, apiKeyEnv string, getenv func(string) string) (ProviderUpstreamConfig, bool, error) {
+	up := ProviderUpstreamConfig{Protocol: proto, BaseURL: baseURL, AuthMode: mode}
+	if mode == config.ProviderAuthModeNone {
+		if strings.TrimSpace(apiKeyEnv) != "" {
+			return ProviderUpstreamConfig{}, false, fmt.Errorf("provider %s api_key_env must be empty when auth_mode is \"none\"", name)
+		}
+		return up, true, nil
+	}
+	if !mode.IsValid() {
+		return ProviderUpstreamConfig{}, false, fmt.Errorf("provider %s unsupported auth_mode %q", name, mode)
+	}
+	cred := strings.TrimSpace(getenv(apiKeyEnv))
+	if len(cred) <= 0 {
+		return ProviderUpstreamConfig{}, false, nil
+	}
+	if mode == config.ProviderAuthModeOAuthRotating {
+		src, err := NewRotatingTokenSource(cred, nil, "llmproxy_oauth_"+name)
+		up.TokenSource = src
+		return up, err == nil, err
+	}
+	up.APIKey = cred
+	return up, true, nil
 }
 
 // DualBridgeProxyConfig configures DualBridgeProxy listeners, upstreams,
@@ -102,8 +133,14 @@ type DualBridgeProxyConfig struct {
 }
 
 type parsedUpstream struct {
-	baseURL *url.URL
-	cred    string
+	providerName     metering.Provider
+	protocol         config.ProviderProtocol
+	protocolExplicit bool
+	wireProvider     metering.Provider
+	baseURL          *url.URL
+	authMode         config.ProviderAuthMode
+	cred             string
+	tokenSource      *RotatingTokenSource
 }
 
 // DualBridgeProxy is an embedded host HTTP reverse proxy listening on separate
@@ -166,6 +203,16 @@ func NewDualBridgeProxy(cfg DualBridgeProxyConfig) (*DualBridgeProxy, error) {
 	if reg == nil {
 		reg = NewRunTokenRegistry(RegistryConfig{Clock: clk})
 	}
+	if reg.classifier != nil {
+		for _, up := range upstreams {
+			if len(up.cred) > 0 {
+				reg.classifier.RegisterLiteral("llmproxy_provider_key_"+string(up.providerName), up.cred)
+			}
+			if tok := up.tokenSource.Token(); len(tok) > 0 {
+				reg.classifier.RegisterLiteral("llmproxy_oauth_"+string(up.providerName), tok)
+			}
+		}
+	}
 
 	p := &DualBridgeProxy{
 		writerAddrConfig:    defaultStr(cfg.WriterListenAddr, DefaultWriterListenAddr),
@@ -202,28 +249,78 @@ func NewDualBridgeProxy(cfg DualBridgeProxyConfig) (*DualBridgeProxy, error) {
 
 func validateUpstreamProviders(providers map[metering.Provider]ProviderUpstreamConfig) (map[metering.Provider]parsedUpstream, error) {
 	out := make(map[metering.Provider]parsedUpstream, len(providers))
-	for provider, up := range providers {
-		if !provider.IsValid() {
-			return nil, fmt.Errorf("%w: %q", metering.ErrUnsupportedProvider, provider)
+	for rawProvider, up := range providers {
+		parsed, err := parseOneUpstreamProvider(rawProvider, up)
+		if err != nil {
+			return nil, err
 		}
-		rawURL := strings.TrimSpace(up.BaseURL)
-		if rawURL == "" {
-			return nil, fmt.Errorf("provider %s base_url must not be empty", provider)
-		}
-		u, err := url.Parse(rawURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, fmt.Errorf("provider %s invalid base_url %q", provider, up.BaseURL)
-		}
-		trimmedCred := strings.TrimSpace(up.APIKey)
-		if len(trimmedCred) <= 0 {
-			return nil, fmt.Errorf("provider %s upstream api key must not be empty", provider)
-		}
-		out[provider] = parsedUpstream{
-			baseURL: u,
-			cred:    trimmedCred,
-		}
+		out[parsed.providerName] = parsed
 	}
 	return out, nil
+}
+
+func parseOneUpstreamProvider(rawProvider metering.Provider, up ProviderUpstreamConfig) (parsedUpstream, error) {
+	name := strings.ToLower(strings.TrimSpace(string(rawProvider)))
+	pcfg := config.ProviderConfig{Protocol: up.Protocol, BaseURL: up.BaseURL, AuthMode: up.AuthMode}
+	proto, ok := pcfg.EffectiveProtocol(name)
+	if !config.IsValidProviderName(name) || !ok {
+		return parsedUpstream{}, fmt.Errorf("%w: %q", metering.ErrUnsupportedProvider, rawProvider)
+	}
+	wireProvider, _, err := metering.ProviderForProtocol(proto)
+	if err != nil {
+		return parsedUpstream{}, err
+	}
+	rawURL := strings.TrimSpace(up.BaseURL)
+	if err := config.ValidateProviderBaseURL(rawURL); err != nil {
+		return parsedUpstream{}, fmt.Errorf("provider %s invalid base_url %q: %w", name, up.BaseURL, err)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return parsedUpstream{}, fmt.Errorf("provider %s invalid base_url %q: %w", name, up.BaseURL, err)
+	}
+	authMode, cred, tokSrc, err := resolveUpstreamAuth(name, pcfg.EffectiveAuthMode(), up)
+	if err != nil {
+		return parsedUpstream{}, err
+	}
+	return parsedUpstream{
+		providerName: metering.Provider(name), protocol: proto,
+		protocolExplicit: strings.TrimSpace(string(up.Protocol)) != "",
+		wireProvider:     wireProvider, baseURL: u, authMode: authMode, cred: cred, tokenSource: tokSrc,
+	}, nil
+}
+
+func resolveUpstreamAuth(name string, mode config.ProviderAuthMode, up ProviderUpstreamConfig) (config.ProviderAuthMode, string, *RotatingTokenSource, error) {
+	cred := strings.TrimSpace(up.APIKey)
+	switch mode {
+	case config.ProviderAuthModeNone:
+		if len(cred) > 0 || up.TokenSource != nil {
+			return "", "", nil, fmt.Errorf("provider %s must not configure credentials when auth_mode is \"none\"", name)
+		}
+		return mode, "", nil, nil
+	case config.ProviderAuthModeOAuthRotating:
+		if up.TokenSource != nil {
+			return mode, "", up.TokenSource, nil
+		}
+		src, err := NewRotatingTokenSource(cred, nil, "llmproxy_oauth_"+name)
+		return mode, "", src, err
+	case config.ProviderAuthModeAPIKey:
+		if len(cred) <= 0 {
+			return "", "", nil, fmt.Errorf("provider %s upstream api key must not be empty", name)
+		}
+		return mode, cred, nil, nil
+	default:
+		return "", "", nil, fmt.Errorf("provider %s unsupported auth_mode %q", name, up.AuthMode)
+	}
+}
+
+// RotateProviderToken atomically swaps the active OAuth/subscription bearer token
+// for an oauth_rotating provider without data races or proxy restart.
+func (p *DualBridgeProxy) RotateProviderToken(provider metering.Provider, newToken string) error {
+	var cls *secretclassifier.Classifier
+	if p.registry != nil {
+		cls = p.registry.classifier
+	}
+	return rotateProviderInMap(p.providers, provider, newToken, cls)
 }
 
 func validateProxyNumbers(cfg DualBridgeProxyConfig) error {
@@ -481,11 +578,22 @@ func (p *DualBridgeProxy) validateRouteAndMethod(w http.ResponseWriter, r *http.
 		writeJSONError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "only POST is allowed")
 		return NormalizedRoute{}, false
 	}
-	if route.Provider != run.Provider {
-		writeJSONError(w, http.StatusForbidden, "permission_error", "endpoint_not_allowed", "endpoint provider does not match run provider")
+	if !p.routeMatchesRun(route, run) {
+		writeJSONError(w, http.StatusForbidden, "permission_error", "endpoint_not_allowed", "endpoint protocol does not match run provider")
 		return NormalizedRoute{}, false
 	}
 	return route, true
+}
+
+func (p *DualBridgeProxy) routeMatchesRun(route NormalizedRoute, run RunMetadata) bool {
+	if upstream, ok := p.providers[run.Provider]; ok {
+		return upstream.matchesRoute(route)
+	}
+	if run.Protocol != "" {
+		wireProv, ep, err := metering.ProviderForProtocol(run.Protocol)
+		return err == nil && route.Provider == wireProv && route.Endpoint == ep
+	}
+	return route.Provider == run.Provider
 }
 
 func (p *DualBridgeProxy) readAndValidateBody(
@@ -514,7 +622,7 @@ func (p *DualBridgeProxy) readAndValidateBody(
 		return nil, "", "", false
 	}
 
-	canonicalModel, err := ValidateModel(run.Provider, run.Models, route.Provider, reqModel)
+	canonicalModel, err := ValidateModelForProvider(run.Provider, p.providers[run.Provider].protocol, run.Models, reqModel)
 	if err != nil {
 		writeJSONError(w, http.StatusForbidden, "permission_error", "model_not_allowed", err.Error())
 		return nil, "", "", false
@@ -634,6 +742,11 @@ func (p *DualBridgeProxy) proxyUpstream(
 	reqModel string,
 	canonicalModel string,
 ) {
+	if _, _, err := upstream.resolveAuthHeader(); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "api_error", "provider_auth_unavailable", "upstream provider auth unavailable")
+		return
+	}
+
 	reqCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
@@ -740,7 +853,9 @@ func rewriteUpstreamRequest(pr *httputil.ProxyRequest, route NormalizedRoute, up
 	pr.Out.TransferEncoding = nil
 	pr.Out.Header.Del("Accept-Encoding")
 	stripCredentialHeaders(pr.Out.Header)
-	injectProviderCredential(pr.Out.Header, route.Provider, upstream.cred)
+	if authHdr, authVal, err := upstream.resolveAuthHeader(); err == nil && authHdr != "" {
+		pr.Out.Header.Set(authHdr, authVal)
+	}
 }
 
 func joinUpstreamURL(base *url.URL, cleanPath, rawQuery string) *url.URL {
@@ -783,18 +898,6 @@ func stripCredentialHeaders(h http.Header) {
 	}
 }
 
-func injectProviderCredential(h http.Header, provider metering.Provider, cred string) {
-	switch provider {
-	case metering.ProviderAnthropic:
-		h.Set("x-api-key", cred)
-	case metering.ProviderOpenAI:
-		h.Set("Authorization", "Bearer "+cred)
-	case metering.ProviderGoogle:
-		h.Set("x-goog-api-key", cred)
-	default:
-	}
-}
-
 func runReverseProxy(rp *httputil.ReverseProxy, teeW *teeResponseWriter, outReq *http.Request) (recoveredAbort bool) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -832,7 +935,7 @@ func (p *DualBridgeProxy) finalizeProxyCall(
 	if err != nil {
 		return
 	}
-	p.recordAndSettle(r.Context(), run.RunID, route, reqModel, canonicalModel, res, false)
+	p.recordAndSettle(r.Context(), run, route, reqModel, canonicalModel, res, false)
 }
 
 func (p *DualBridgeProxy) finalizeSSECall(
@@ -850,7 +953,7 @@ func (p *DualBridgeProxy) finalizeSSECall(
 		teeW.emitSSEErrorIfNeeded(code, msg)
 	}
 	res := extractor.Finalize(aborted)
-	p.recordAndSettle(r.Context(), run.RunID, route, reqModel, canonicalModel, res, aborted)
+	p.recordAndSettle(r.Context(), run, route, reqModel, canonicalModel, res, aborted)
 }
 
 func (p *DualBridgeProxy) abortErrorDetail(runID string) (string, string) {
@@ -866,16 +969,16 @@ func (p *DualBridgeProxy) abortErrorDetail(runID string) (string, string) {
 
 func (p *DualBridgeProxy) recordAndSettle(
 	reqCtx context.Context,
-	runID string,
+	run RunMetadata,
 	route NormalizedRoute,
 	reqModel string,
 	canonicalModel string,
 	res metering.ExtractResult,
 	aborted bool,
 ) {
-	usage, costUSD := calculateUsageCost(p.pricing, route.Provider, res.Model, canonicalModel, res.Raw)
+	usage, costUSD := calculateUsageCostForProvider(p.pricing, route.Provider, run.Provider, res.Model, canonicalModel, res.Raw)
 	if costUSD == 0 && p.pricing != nil {
-		usage, costUSD = calculateUsageCost(p.pricing, route.Provider, reqModel, canonicalModel, res.Raw)
+		usage, costUSD = calculateUsageCostForProvider(p.pricing, route.Provider, run.Provider, reqModel, canonicalModel, res.Raw)
 	}
 	usage.CostUSD = costUSD
 
@@ -883,22 +986,22 @@ func (p *DualBridgeProxy) recordAndSettle(
 		RequestID:    fmt.Sprintf("req-%d", p.reqSeq.Add(1)),
 		Endpoint:     route.Endpoint,
 		Model:        firstNonEmpty(res.Model, reqModel, canonicalModel),
-		Provider:     route.Provider,
+		Provider:     run.Provider,
 		Usage:        usage,
 		Estimated:    res.EstimatedOutput,
 		Aborted:      aborted,
 		FinishReason: res.FinishReason,
 		RecordedAt:   p.clock.Now().UTC(),
 	}
-	if err := p.registry.RecordUsage(runID, rec); err != nil && p.logger != nil {
-		p.logger.Warn("record llmproxy usage failed", "run_id", runID, "error", err)
+	if err := p.registry.RecordUsage(run.RunID, rec); err != nil && p.logger != nil {
+		p.logger.Warn("record llmproxy usage failed", "run_id", run.RunID, "error", err)
 	}
 
 	if p.budget != nil && !p.deferSettlement {
 		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), defaultSettleTimeout)
 		defer cancel()
-		if err := p.SettleRun(settleCtx, runID); err != nil && p.logger != nil {
-			p.logger.Warn("settle llmproxy budget failed", "run_id", runID, "error", err)
+		if err := p.SettleRun(settleCtx, run.RunID); err != nil && p.logger != nil {
+			p.logger.Warn("settle llmproxy budget failed", "run_id", run.RunID, "error", err)
 		}
 	}
 }

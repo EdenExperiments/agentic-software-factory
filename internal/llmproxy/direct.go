@@ -378,6 +378,12 @@ func validateJSONSchema(raw json.RawMessage) (json.RawMessage, error) {
 	return json.RawMessage(trimmed), nil
 }
 
+// RotateProviderToken atomically swaps the active OAuth/subscription bearer token
+// for an oauth_rotating provider without data races.
+func (c *DirectCompletionClient) RotateProviderToken(provider metering.Provider, newToken string) error {
+	return rotateProviderInMap(c.providers, provider, newToken, nil)
+}
+
 func (c *DirectCompletionClient) resolveModel(rawAlias string) (resolvedModel, error) {
 	cur := strings.TrimSpace(rawAlias)
 	if cur == "" {
@@ -396,16 +402,16 @@ func (c *DirectCompletionClient) resolveModel(rawAlias string) (resolvedModel, e
 		return resolvedModel{}, fmt.Errorf("%w: %q", ErrUnknownModelAlias, rawAlias)
 	}
 	provider := metering.Provider(strings.ToLower(strings.TrimSpace(providerStr)))
-	if !provider.IsValid() {
+	upstream, configured := c.providers[provider]
+	if !configured {
+		if _, isBuiltIn := config.InferProviderProtocol(string(provider)); isBuiltIn {
+			return resolvedModel{}, fmt.Errorf("%w: %s (model %q)", ErrProviderNotConfigured, provider, cur)
+		}
 		return resolvedModel{}, fmt.Errorf("%w: %q", metering.ErrUnsupportedProvider, providerStr)
 	}
-	canonical, bare, ok := normalizeModelForProvider(provider, string(provider)+"/"+strings.TrimSpace(rest))
+	canonical, bare, ok := normalizeModelForNamedProvider(provider, upstream.protocol, string(provider)+"/"+strings.TrimSpace(rest))
 	if !ok {
 		return resolvedModel{}, fmt.Errorf("%w: invalid model %q", ErrInvalidRequest, cur)
-	}
-	upstream, ok := c.providers[provider]
-	if !ok {
-		return resolvedModel{}, fmt.Errorf("%w: %s (model %q)", ErrProviderNotConfigured, provider, canonical)
 	}
 	return resolvedModel{
 		provider:  provider,
@@ -506,8 +512,12 @@ func (c *DirectCompletionClient) buildProviderRequest(
 	req core.LLMCompletionRequest,
 	schema json.RawMessage,
 ) (builtCompletionRequest, error) {
+	authHdr, authVal, err := target.upstream.resolveAuthHeader()
+	if err != nil {
+		return builtCompletionRequest{}, err
+	}
 	maxTokens := req.MaxTokens
-	if maxTokens <= 0 && target.provider == metering.ProviderAnthropic {
+	if maxTokens <= 0 && target.upstream.protocol == config.ProviderProtocolAnthropic {
 		maxTokens = c.defaultMaxTokens
 	}
 
@@ -519,22 +529,22 @@ func (c *DirectCompletionClient) buildProviderRequest(
 		cacheApplied bool
 	)
 
-	switch target.provider {
-	case metering.ProviderAnthropic:
+	switch target.upstream.protocol {
+	case config.ProviderProtocolAnthropic:
 		endpoint = metering.EndpointAnthropicMessages
 		reqPath = string(endpoint)
 		payload, cacheApplied = buildAnthropicPayload(target.bare, req, schema, maxTokens)
-	case metering.ProviderOpenAI:
-		endpoint = c.openAIEndpoint
+	case config.ProviderProtocolOpenAIChat, config.ProviderProtocolOpenAIResponses:
+		endpoint = c.resolveDirectOpenAIEndpoint(target)
 		reqPath = string(endpoint)
 		payload, cacheApplied = buildOpenAIPayload(endpoint, target.bare, req, schema, maxTokens)
-	case metering.ProviderGoogle:
+	case config.ProviderProtocolGoogle:
 		endpoint = metering.EndpointGoogleGenerateContent
 		reqPath = "/v1beta/models/" + target.bare + ":streamGenerateContent"
 		rawQuery = "alt=sse"
 		payload, cacheApplied = buildGeminiPayload(req, schema, maxTokens)
 	default:
-		return builtCompletionRequest{}, fmt.Errorf("%w: %q", metering.ErrUnsupportedProvider, target.provider)
+		return builtCompletionRequest{}, fmt.Errorf("%w: %q", metering.ErrUnsupportedProvider, target.upstream.protocol)
 	}
 
 	bodyBytes, err := marshalJSONNoEscape(payload)
@@ -548,16 +558,28 @@ func (c *DirectCompletionClient) buildProviderRequest(
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
-	if target.provider == metering.ProviderAnthropic {
+	if target.upstream.protocol == config.ProviderProtocolAnthropic {
 		httpReq.Header.Set("anthropic-version", anthropicAPIVersion)
 	}
-	injectProviderCredential(httpReq.Header, target.provider, target.upstream.cred)
+	if authHdr != "" {
+		httpReq.Header.Set(authHdr, authVal)
+	}
 
 	return builtCompletionRequest{
 		httpReq:      httpReq,
 		endpoint:     endpoint,
 		cacheApplied: cacheApplied,
 	}, nil
+}
+
+func (c *DirectCompletionClient) resolveDirectOpenAIEndpoint(target resolvedModel) metering.Endpoint {
+	if target.upstream.protocol == config.ProviderProtocolOpenAIChat {
+		return metering.EndpointOpenAIChatCompletions
+	}
+	if !target.upstream.protocolExplicit && target.provider == metering.ProviderOpenAI {
+		return c.openAIEndpoint
+	}
+	return metering.EndpointOpenAIResponses
 }
 
 func buildAnthropicPayload(
@@ -825,13 +847,13 @@ func (c *DirectCompletionClient) consumeAndFinalize(
 	built builtCompletionRequest,
 	hold directBudgetHold,
 ) (core.LLMCompletionResponse, error) {
-	extractor, err := metering.NewStreamExtractor(target.provider, built.endpoint)
+	extractor, err := metering.NewStreamExtractor(target.upstream.wireProvider, built.endpoint)
 	if err != nil {
 		c.releaseHoldOnFailure(parentCtx, hold)
 		return core.LLMCompletionResponse{}, err
 	}
 
-	collector := newDirectSSECollector(target.provider, built.endpoint)
+	collector := newDirectSSECollector(target.upstream.wireProvider, built.endpoint)
 	streamErr := readSSEStream(callCtx, resp.Body, c.maxResponseBytes, extractor, collector)
 
 	aborted := streamErr != nil || collector.isAborted()
@@ -868,9 +890,9 @@ func (c *DirectCompletionClient) buildCompletionResponse(
 	aborted bool,
 	extractRes metering.ExtractResult,
 ) core.LLMCompletionResponse {
-	usage, costUSD := calculateUsageCost(c.pricing, target.provider, extractRes.Model, target.canonical, extractRes.Raw)
+	usage, costUSD := calculateUsageCostForProvider(c.pricing, target.upstream.wireProvider, target.provider, extractRes.Model, target.canonical, extractRes.Raw)
 	if costUSD == 0 && c.pricing != nil {
-		usage, costUSD = calculateUsageCost(c.pricing, target.provider, target.bare, target.canonical, extractRes.Raw)
+		usage, costUSD = calculateUsageCostForProvider(c.pricing, target.upstream.wireProvider, target.provider, target.bare, target.canonical, extractRes.Raw)
 	}
 	usage.CostUSD = costUSD
 	return core.LLMCompletionResponse{

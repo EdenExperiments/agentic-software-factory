@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/netip"
 	"slices"
@@ -15,23 +14,28 @@ import (
 
 const sha256Marker = "@sha256:"
 
-// ParseDaemonConfig parses and validates factoryd.yaml bytes with KnownFields(true).
+// ParseDaemonConfig parses and validates factoryd.yaml bytes with KnownFields(true)
+// while permitting top-level ^x- extension keys.
 func ParseDaemonConfig(data []byte) (DaemonConfig, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return DaemonConfig{}, errors.New("daemon config must not be empty")
 	}
 
 	var cfg DaemonConfig
-	if err := decodeStrictYAML(data, &cfg); err != nil {
+	exts, err := decodeStrictYAMLWithExtensions(data, &cfg)
+	if err != nil {
 		return DaemonConfig{}, fmt.Errorf("parse daemon config: %w", err)
 	}
+	cfg.Extensions = exts
 	if err := validateDaemonConfig(cfg); err != nil {
 		return DaemonConfig{}, err
 	}
+	normalizeDaemonProviders(&cfg.LLMProxy)
 	return cfg, nil
 }
 
-// ParseRepoConfig parses and validates /factory.yml bytes overlaid on DefaultRepoConfig().
+// ParseRepoConfig parses and validates /factory.yml bytes overlaid on DefaultRepoConfig(),
+// enforcing KnownFields(true) while permitting top-level ^x- extension keys.
 // Empty or whitespace-only input returns DefaultRepoConfig().
 func ParseRepoConfig(data []byte) (RepoConfig, error) {
 	cfg := DefaultRepoConfig()
@@ -39,9 +43,11 @@ func ParseRepoConfig(data []byte) (RepoConfig, error) {
 		return cfg, nil
 	}
 
-	if err := decodeStrictYAML(data, &cfg); err != nil {
+	exts, err := decodeStrictYAMLWithExtensions(data, &cfg)
+	if err != nil {
 		return RepoConfig{}, fmt.Errorf("parse repo config: %w", err)
 	}
+	cfg.Extensions = exts
 	cfg.Quality.ProtectedPaths = mergeProtectedPaths(DefaultProtectedPaths(), cfg.Quality.ProtectedPaths)
 
 	if err := validateRepoConfig(cfg); err != nil {
@@ -92,14 +98,7 @@ func decodeStrictYAML(data []byte, dst any) error {
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return errors.New("unexpected trailing YAML document")
-		}
-		return fmt.Errorf("trailing YAML content: %w", err)
-	}
-	return nil
+	return ensureNoTrailingYAML(dec)
 }
 
 func validateDaemonConfig(cfg DaemonConfig) error {
@@ -154,6 +153,16 @@ func validateDaemonLLMProxy(proxy LLMProxyConfig) error {
 	}
 	if writerPrefix.Overlaps(untrustedPrefix) {
 		return fmt.Errorf("llm_proxy.writer_subnet (%s) and untrusted_subnet (%s) must not overlap", proxy.WriterSubnet, proxy.UntrustedSubnet)
+	}
+	for _, ep := range proxy.AllowedEndpoints {
+		if !IsValidEndpointPattern(ep) {
+			return fmt.Errorf("llm_proxy.allowed_endpoints contains invalid endpoint %q", ep)
+		}
+	}
+	for name, pcfg := range proxy.Providers {
+		if err := ValidateProviderConfig(name, pcfg); err != nil {
+			return err
+		}
 	}
 	return nil
 }

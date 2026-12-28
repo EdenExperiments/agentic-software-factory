@@ -171,6 +171,52 @@ func (r RiskTieredBudget) ClampTo(ceiling RiskTieredBudget) RiskTieredBudget {
 	}
 }
 
+// ProviderProtocol identifies the upstream wire protocol spoken by a named LLM provider.
+type ProviderProtocol string
+
+const (
+	ProviderProtocolAnthropic       ProviderProtocol = "anthropic"
+	ProviderProtocolOpenAIChat      ProviderProtocol = "openai_chat"
+	ProviderProtocolOpenAIResponses ProviderProtocol = "openai_responses"
+	ProviderProtocolGoogle          ProviderProtocol = "google"
+)
+
+// IsValid reports whether p is one of the 4 supported wire protocols.
+func (p ProviderProtocol) IsValid() bool {
+	return p == ProviderProtocolAnthropic || p == ProviderProtocolOpenAIChat ||
+		p == ProviderProtocolOpenAIResponses || p == ProviderProtocolGoogle
+}
+
+// InferProviderProtocol maps built-in provider names to default wire protocols.
+func InferProviderProtocol(providerName string) (ProviderProtocol, bool) {
+	switch strings.ToLower(strings.TrimSpace(providerName)) {
+	case "anthropic":
+		return ProviderProtocolAnthropic, true
+	case "openai":
+		return ProviderProtocolOpenAIResponses, true
+	case "google":
+		return ProviderProtocolGoogle, true
+	case "openrouter":
+		return ProviderProtocolOpenAIChat, true
+	default:
+		return "", false
+	}
+}
+
+// ProviderAuthMode selects how host llmproxy authenticates to an upstream LLM provider.
+type ProviderAuthMode string
+
+const (
+	ProviderAuthModeAPIKey        ProviderAuthMode = "api_key"
+	ProviderAuthModeNone          ProviderAuthMode = "none"
+	ProviderAuthModeOAuthRotating ProviderAuthMode = "oauth_rotating"
+)
+
+// IsValid reports whether m is a supported provider authentication mode.
+func (m ProviderAuthMode) IsValid() bool {
+	return m == ProviderAuthModeAPIKey || m == ProviderAuthModeNone || m == ProviderAuthModeOAuthRotating
+}
+
 // DaemonConfig represents the host daemon configuration in factoryd.yaml.
 type DaemonConfig struct {
 	Version       int                  `yaml:"version"`
@@ -187,6 +233,7 @@ type DaemonConfig struct {
 	Retention     RetentionConfig      `yaml:"retention"`
 	Notifications NotificationsConfig  `yaml:"notifications"`
 	EnrolledRepos []EnrolledRepoConfig `yaml:"enrolled_repos"`
+	Extensions    map[string]any       `yaml:"-"`
 }
 
 // PostgresConfig holds environment variable names for the 4 Postgres roles.
@@ -239,10 +286,29 @@ type LLMProxyConfig struct {
 	Providers              map[string]ProviderConfig `yaml:"providers"`
 }
 
-// ProviderConfig defines upstream LLM provider base URL and API key env var.
+// ProviderConfig defines an arbitrary named upstream LLM provider's wire
+// protocol, base URL, authentication mode, and host credential env var.
 type ProviderConfig struct {
-	BaseURL   string `yaml:"base_url"`
-	APIKeyEnv string `yaml:"api_key_env"`
+	Protocol  ProviderProtocol `yaml:"protocol"`
+	BaseURL   string           `yaml:"base_url"`
+	AuthMode  ProviderAuthMode `yaml:"auth_mode"`
+	APIKeyEnv string           `yaml:"api_key_env"`
+}
+
+// EffectiveProtocol returns the explicit wire protocol or infers it for built-in provider names.
+func (p ProviderConfig) EffectiveProtocol(providerName string) (ProviderProtocol, bool) {
+	if proto := ProviderProtocol(strings.ToLower(strings.TrimSpace(string(p.Protocol)))); proto != "" {
+		return proto, proto.IsValid()
+	}
+	return InferProviderProtocol(providerName)
+}
+
+// EffectiveAuthMode returns the explicit auth_mode or defaults to api_key.
+func (p ProviderConfig) EffectiveAuthMode() ProviderAuthMode {
+	if mode := ProviderAuthMode(strings.ToLower(strings.TrimSpace(string(p.AuthMode)))); mode != "" {
+		return mode
+	}
+	return ProviderAuthModeAPIKey
 }
 
 // RegistryProxyConfig configures the Slice 4+ GET-only package registry proxy.
@@ -330,6 +396,7 @@ type RepoConfig struct {
 	Intake        IntakeConfig        `yaml:"intake"`
 	CoAuthor      CoAuthorConfig      `yaml:"co_author"`
 	Skills        SkillsConfig        `yaml:"skills"`
+	Extensions    map[string]any      `yaml:"-"`
 }
 
 // BranchingConfig configures direct vs. stacked branching behavior.

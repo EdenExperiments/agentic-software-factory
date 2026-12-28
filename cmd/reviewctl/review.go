@@ -30,6 +30,8 @@ type reviewOptions struct {
 	baseRef     string
 	headRef     string
 	diffPath    string
+	configPath  string
+	model       string
 	mode        string
 	format      string
 	outPath     string
@@ -76,6 +78,8 @@ func parseReviewFlags(args []string, stderr io.Writer) (reviewOptions, error) {
 	fs.StringVar(&opts.baseRef, "base", "", "base git ref/SHA for range diff")
 	fs.StringVar(&opts.headRef, "head", "HEAD", "head git ref/SHA for range diff and idempotency key")
 	fs.StringVar(&opts.diffPath, "diff", "", "path to unified diff file (skips running git diff)")
+	fs.StringVar(&opts.configPath, "config", "", "path to /factory.yml repo config (auto-loads <repo-dir>/factory.yml when present)")
+	fs.StringVar(&opts.model, "model", "", "optional model alias or <provider>/<model> override (e.g. frontier, openai/gpt-5.2, openrouter/anthropic/claude-sonnet-4-6)")
 	fs.StringVar(&opts.mode, "mode", "llm_direct", "execution mode (llm_direct)")
 	fs.StringVar(&opts.format, "format", "json", "output format: json or markdown")
 	fs.StringVar(&opts.outPath, "out", "", "optional file path to write rendered verdict")
@@ -110,25 +114,65 @@ func validateReviewOptions(opts *reviewOptions) error {
 	}
 	opts.outPath = strings.TrimSpace(opts.outPath)
 	opts.diffPath = strings.TrimSpace(opts.diffPath)
+	opts.configPath = strings.TrimSpace(opts.configPath)
+	opts.model = strings.TrimSpace(opts.model)
+	if opts.model != "" && !isValidCLIModelOverride(opts.model) {
+		return fmt.Errorf("invalid --model %q", opts.model)
+	}
 	opts.repoName = strings.TrimSpace(opts.repoName)
 	opts.headRef = strings.TrimSpace(opts.headRef)
 	return nil
 }
 
+func isValidCLIModelOverride(model string) bool {
+	lower := strings.ToLower(model)
+	return !strings.Contains(model, "..") && !strings.Contains(model, `\`) &&
+		!strings.ContainsAny(model, " \t\r\n#?") && !strings.Contains(lower, "%2e") &&
+		!strings.Contains(lower, "%2f") && !strings.Contains(lower, "%5c") &&
+		!strings.HasPrefix(model, "/") && !strings.HasSuffix(model, "/")
+}
+
+func loadReviewRepoConfig(opts reviewOptions) (config.RepoConfig, error) {
+	if opts.configPath != "" {
+		raw, err := readFileSafely(opts.configPath)
+		if err != nil {
+			return config.RepoConfig{}, fmt.Errorf("read --config %q: %w", opts.configPath, err)
+		}
+		return config.ParseRepoConfig(raw)
+	}
+	root, err := os.OpenRoot(opts.repoDir)
+	if err != nil {
+		return config.DefaultRepoConfig(), nil
+	}
+	defer func() { _ = root.Close() }()
+	raw, err := root.ReadFile("factory.yml")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return config.DefaultRepoConfig(), nil
+		}
+		return config.RepoConfig{}, fmt.Errorf("read repo factory.yml: %w", err)
+	}
+	return config.ParseRepoConfig(raw)
+}
+
 func executeReview(ctx context.Context, opts reviewOptions) (reviewengine.ReviewVerdict, error) {
+	repoCfg, err := loadReviewRepoConfig(opts)
+	if err != nil {
+		return reviewengine.ReviewVerdict{}, err
+	}
 	diff, touchedFiles, err := loadDiffAndFiles(ctx, opts)
 	if err != nil {
 		return reviewengine.ReviewVerdict{}, err
 	}
 	headSHA := resolveHeadSHA(ctx, opts)
 	repoMapSummary, agentsMD, treeReader := loadRepoIntel(ctx, opts.repoDir, opts.baseRef, touchedFiles)
-	req := buildCLIReviewRequest(opts, headSHA, diff, touchedFiles, repoMapSummary, agentsMD)
+	req := buildCLIReviewRequest(opts, repoCfg, headSHA, diff, touchedFiles, repoMapSummary, agentsMD)
 
 	if opts.dryRun {
 		return executeDryRunReview(req), nil
 	}
 
-	providers := ResolveProvidersFromEnv(os.Getenv, opts.upstreamURL)
+	providers := ResolveReviewProviders(os.Getenv, opts.upstreamURL, req.LensModel)
 	embedded, err := StartEmbeddedProxy(ctx, EmbeddedProxyConfig{
 		MaxCostUSD: opts.maxCostUSD,
 		Providers:  providers,
@@ -150,11 +194,9 @@ func executeReview(ctx context.Context, opts reviewOptions) (reviewengine.Review
 	svc, err := reviewservice.NewService(reviewservice.ServiceConfig{
 		Store:                 store,
 		LLM:                   embedded.Direct,
-		Budget:                embedded.Budget,
 		DefaultSnapshotReader: snapReader,
-		DefaultRepoConfig:     config.DefaultRepoConfig(),
+		DefaultRepoConfig:     repoCfg,
 		MaxCostUSDPerDay:      opts.maxCostUSD,
-		ReservationUSD:        opts.maxCostUSD,
 	})
 	if err != nil {
 		return reviewengine.ReviewVerdict{}, fmt.Errorf("init review service: %w", err)
@@ -164,6 +206,7 @@ func executeReview(ctx context.Context, opts reviewOptions) (reviewengine.Review
 
 func buildCLIReviewRequest(
 	opts reviewOptions,
+	repoCfg config.RepoConfig,
 	headSHA string,
 	diff string,
 	touchedFiles []string,
@@ -174,7 +217,7 @@ func buildCLIReviewRequest(
 	if opts.issueNumber > 0 {
 		mode = reviewengine.ReviewModeTaskContract
 	}
-	defaultCfg := config.DefaultRepoConfig()
+	writerModel, lensModel, criticModel, criticAltModel := resolveReviewModels(opts, repoCfg, mode)
 	return reviewengine.ReviewRequest{
 		RepoFullName: opts.repoName,
 		PRNumber:     opts.prNumber,
@@ -190,14 +233,33 @@ func buildCLIReviewRequest(
 		RepoMap:      repoMap,
 		AgentsMD:     agentsMD,
 		RiskInput: reviewengine.RiskInput{
-			FilesChanged: touchedFiles,
-			DiffLines:    countDiffLines(diff),
+			FilesChanged:     touchedFiles,
+			DiffLines:        countDiffLines(diff),
+			Concerns:         repoCfg.Review.Concerns,
+			SkipLLMOnLowRisk: repoCfg.Review.SkipLLMOnLowRisk,
 		},
-		ReviewConfig: defaultCfg.Review,
-		WriterModel:  "standard",
-		LensModel:    "standard",
-		CriticModel:  "critic_alt",
+		ReviewConfig:   repoCfg.Review,
+		WriterModel:    writerModel,
+		LensModel:      lensModel,
+		CriticModel:    criticModel,
+		CriticAltModel: criticAltModel,
 	}
+}
+
+func resolveReviewModels(opts reviewOptions, repoCfg config.RepoConfig, mode reviewengine.ReviewMode) (writerModel, lensModel, criticModel, criticAltModel string) {
+	aliases := DefaultModelAliases()
+	if opts.model != "" {
+		resolved := ResolveModelAlias(opts.model, aliases)
+		return resolved, resolved, resolved, ""
+	}
+	lensLane := config.LanePRReview
+	if mode == reviewengine.ReviewModeTaskContract {
+		lensLane = config.LaneReviewer
+	}
+	writerModel = ResolveModelAlias(firstNonEmptyStr(repoCfg.Execution.Lanes[config.LaneWriter].Model, repoCfg.Execution.DefaultModel, "standard"), aliases)
+	lensModel = ResolveModelAlias(firstNonEmptyStr(repoCfg.Execution.Lanes[lensLane].Model, repoCfg.Execution.DefaultModel, "standard"), aliases)
+	criticAltModel = ResolveModelAlias(firstNonEmptyStr(repoCfg.Execution.Lanes[config.LaneCritic].Model, "critic_alt"), aliases)
+	return writerModel, lensModel, lensModel, criticAltModel
 }
 
 func executeDryRunReview(req reviewengine.ReviewRequest) reviewengine.ReviewVerdict {

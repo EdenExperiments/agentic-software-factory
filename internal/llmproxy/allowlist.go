@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 )
 
 var (
@@ -27,7 +28,10 @@ var (
 	ErrInvalidRequest = errors.New("invalid request payload")
 )
 
-var geminiRoutePattern = regexp.MustCompile(`^/v1beta/models/([a-zA-Z0-9._-]+):(generateContent|streamGenerateContent)$`)
+var (
+	geminiRoutePattern = regexp.MustCompile(`^/v1beta/models/([a-zA-Z0-9._-]+):(generateContent|streamGenerateContent)$`)
+	googleModelPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+)
 
 // NormalizedRoute describes a validated, path-normalized upstream LLM route.
 type NormalizedRoute struct {
@@ -233,12 +237,23 @@ func ValidateModel(allowedProvider metering.Provider, allowedModels []string, re
 	if !allowedProvider.IsValid() || !reqProvider.IsValid() || reqProvider != allowedProvider {
 		return "", fmt.Errorf("%w: provider %q not allowed for run", ErrModelNotAllowed, reqProvider)
 	}
-	canonical, bare, ok := normalizeModelForProvider(reqProvider, reqModel)
+	proto, _ := config.InferProviderProtocol(string(allowedProvider))
+	return ValidateModelForProvider(allowedProvider, proto, allowedModels, reqModel)
+}
+
+// ValidateModelForProvider enforces the per-run model allowlist for an arbitrary
+// named provider and wire protocol, returning the canonical "<provider>/<model>" ID.
+func ValidateModelForProvider(provider metering.Provider, proto config.ProviderProtocol, allowedModels []string, reqModel string) (string, error) {
+	if !config.IsValidProviderName(string(provider)) {
+		return "", fmt.Errorf("%w: invalid provider %q", ErrModelNotAllowed, provider)
+	}
+	canonical, bare, ok := normalizeModelForNamedProvider(provider, proto, reqModel)
 	if !ok {
 		return "", fmt.Errorf("%w: invalid model %q", ErrModelNotAllowed, reqModel)
 	}
 	for _, candidate := range allowedModels {
-		if modelsMatchForProvider(reqProvider, candidate, bare) || modelsMatchForProvider(reqProvider, candidate, canonical) {
+		if modelsMatchForNamedProvider(provider, proto, candidate, bare) ||
+			modelsMatchForNamedProvider(provider, proto, candidate, canonical) {
 			return canonical, nil
 		}
 	}
@@ -246,27 +261,52 @@ func ValidateModel(allowedProvider metering.Provider, allowedModels []string, re
 }
 
 func modelsMatchForProvider(provider metering.Provider, a, b string) bool {
-	ca, ba, okA := normalizeModelForProvider(provider, a)
-	cb, bb, okB := normalizeModelForProvider(provider, b)
+	proto, _ := config.InferProviderProtocol(string(provider))
+	return modelsMatchForNamedProvider(provider, proto, a, b)
+}
+
+func modelsMatchForNamedProvider(provider metering.Provider, proto config.ProviderProtocol, a, b string) bool {
+	ca, ba, okA := normalizeModelForNamedProvider(provider, proto, a)
+	cb, bb, okB := normalizeModelForNamedProvider(provider, proto, b)
 	if !okA || !okB {
 		return false
 	}
 	return ca == cb && ba == bb
 }
 
-func normalizeModelForProvider(provider metering.Provider, model string) (canonical, bare string, ok bool) {
-	if !provider.IsValid() || model == "" || strings.TrimSpace(model) != model {
+func normalizeModelForNamedProvider(provider metering.Provider, proto config.ProviderProtocol, model string) (canonical, bare string, ok bool) {
+	if !config.IsValidProviderName(string(provider)) || !isSafeModelToken(model) {
 		return "", "", false
 	}
-	if strings.Contains(model, "..") || strings.Contains(model, `\`) || strings.ContainsAny(model, " \t\r\n") {
-		return "", "", false
-	}
-	if strings.Contains(model, "/") {
-		prefix, rest, _ := strings.Cut(model, "/")
-		if prefix != string(provider) || rest == "" || strings.Contains(rest, "/") {
+	prefix := string(provider) + "/"
+	switch {
+	case provider.IsValid() && strings.Contains(model, "/"):
+		p, rest, _ := strings.Cut(model, "/")
+		if p != string(provider) || strings.Contains(rest, "/") {
 			return "", "", false
 		}
-		return model, rest, true
+		canonical, bare = model, rest
+	case strings.HasPrefix(model, prefix):
+		canonical, bare = model, strings.TrimPrefix(model, prefix)
+	default:
+		canonical, bare = prefix+model, model
 	}
-	return string(provider) + "/" + model, model, true
+	if !isValidBareModel(proto, bare) {
+		return "", "", false
+	}
+	return canonical, bare, true
+}
+
+func isValidBareModel(proto config.ProviderProtocol, bare string) bool {
+	if bare == "" || strings.HasPrefix(bare, "/") || strings.HasSuffix(bare, "/") {
+		return false
+	}
+	return proto != config.ProviderProtocolGoogle || googleModelPattern.MatchString(bare)
+}
+
+func isSafeModelToken(model string) bool {
+	return model != "" && strings.TrimSpace(model) == model &&
+		!strings.Contains(model, "..") && !strings.Contains(model, `\`) &&
+		!strings.Contains(model, "//") && !strings.ContainsAny(model, "\t?") &&
+		!hasUnsafePathChars(model) && !hasEncodedTraversal(strings.ToLower(model))
 }

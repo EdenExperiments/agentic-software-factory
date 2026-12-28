@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 )
 
 func assertUsageEqual(t *testing.T, got, want core.LLMUsage) {
@@ -426,5 +427,24 @@ func TestInjectOpenAIStreamUsageErrors(t *testing.T) {
 				t.Fatal("expected error, got nil")
 			}
 		})
+	}
+}
+
+func TestProviderForProtocol(t *testing.T) {
+	for proto, want := range map[config.ProviderProtocol]struct {
+		p  Provider
+		ep Endpoint
+	}{
+		config.ProviderProtocolAnthropic:       {ProviderAnthropic, EndpointAnthropicMessages},
+		config.ProviderProtocolOpenAIChat:      {ProviderOpenAI, EndpointOpenAIChatCompletions},
+		config.ProviderProtocolOpenAIResponses: {ProviderOpenAI, EndpointOpenAIResponses},
+		config.ProviderProtocolGoogle:          {ProviderGoogle, EndpointGoogleGenerateContent},
+	} {
+		if p, ep, err := ProviderForProtocol(proto); err != nil || p != want.p || ep != want.ep {
+			t.Errorf("ProviderForProtocol(%q) = (%q,%q,%v)", proto, p, ep, err)
+		}
+	}
+	if _, _, err := ProviderForProtocol("bogus"); !errors.Is(err, ErrUnsupportedProvider) {
+		t.Fatalf("expected ErrUnsupportedProvider, got %v", err)
 	}
 }

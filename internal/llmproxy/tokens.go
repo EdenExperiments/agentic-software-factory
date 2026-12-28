@@ -17,6 +17,7 @@ import (
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
 
@@ -65,6 +66,7 @@ type RunSpec struct {
 	ReservationID     string
 	ClaimEpoch        int64
 	Provider          metering.Provider
+	Protocol          config.ProviderProtocol
 	Models            []string
 	Bridge            Bridge
 	MaxCostUSD        float64
@@ -98,6 +100,7 @@ type RunMetadata struct {
 	ReservationID     string
 	ClaimEpoch        int64
 	Provider          metering.Provider
+	Protocol          config.ProviderProtocol
 	Models            []string
 	Bridge            Bridge
 	MaxCostUSD        float64
@@ -149,6 +152,7 @@ func (e *runEntry) snapshotLocked() RunMetadata {
 		ReservationID:     e.spec.ReservationID,
 		ClaimEpoch:        e.spec.ClaimEpoch,
 		Provider:          e.spec.Provider,
+		Protocol:          e.spec.Protocol,
 		Models:            models,
 		Bridge:            e.spec.Bridge,
 		MaxCostUSD:        e.spec.MaxCostUSD,
@@ -421,8 +425,8 @@ func validateRunSpec(spec RunSpec) error {
 	if strings.TrimSpace(spec.RunID) == "" {
 		return errors.New("run_id must not be empty")
 	}
-	if !spec.Provider.IsValid() {
-		return fmt.Errorf("%w: %q", metering.ErrUnsupportedProvider, spec.Provider)
+	if err := validateRunSpecProvider(spec.Provider, spec.Protocol); err != nil {
+		return err
 	}
 	if !spec.Bridge.IsValid() {
 		return fmt.Errorf("invalid proxy bridge %q", spec.Bridge)
@@ -447,6 +451,23 @@ func validateRunSpec(spec RunSpec) error {
 		if math.IsNaN(fc.val) || math.IsInf(fc.val, 0) || fc.val < 0 {
 			return fmt.Errorf("%s must be finite and >= 0, got %v", fc.name, fc.val)
 		}
+	}
+	return nil
+}
+
+func validateRunSpecProvider(provider metering.Provider, proto config.ProviderProtocol) error {
+	name := string(provider)
+	if !config.IsValidProviderName(name) {
+		return fmt.Errorf("%w: %q", metering.ErrUnsupportedProvider, provider)
+	}
+	if proto != "" {
+		if !proto.IsValid() {
+			return fmt.Errorf("%w: protocol %q", metering.ErrUnsupportedProvider, proto)
+		}
+		return nil
+	}
+	if _, ok := config.InferProviderProtocol(name); !ok {
+		return fmt.Errorf("%w: %q", metering.ErrUnsupportedProvider, provider)
 	}
 	return nil
 }

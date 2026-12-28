@@ -12,9 +12,10 @@ import (
 	"strings"
 
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 )
 
-// Provider identifies an upstream LLM API provider supported by llmproxy.
+// Provider identifies an upstream LLM API wire-protocol family supported by metering.
 type Provider string
 
 const (
@@ -23,16 +24,33 @@ const (
 	ProviderGoogle    Provider = "google"
 )
 
-// ErrUnsupportedProvider indicates an unrecognized LLM provider.
+// ErrUnsupportedProvider indicates an unrecognized LLM provider or wire protocol.
 var ErrUnsupportedProvider = errors.New("unsupported llm provider")
 
-// IsValid reports whether p is a supported LLM provider.
+// IsValid reports whether p is a supported LLM wire-protocol family.
 func (p Provider) IsValid() bool {
 	switch p {
 	case ProviderAnthropic, ProviderOpenAI, ProviderGoogle:
 		return true
 	default:
 		return false
+	}
+}
+
+// ProviderForProtocol maps a configured wire protocol to its metering Provider
+// family and default canonical Endpoint.
+func ProviderForProtocol(proto config.ProviderProtocol) (Provider, Endpoint, error) {
+	switch proto {
+	case config.ProviderProtocolAnthropic:
+		return ProviderAnthropic, EndpointAnthropicMessages, nil
+	case config.ProviderProtocolOpenAIChat:
+		return ProviderOpenAI, EndpointOpenAIChatCompletions, nil
+	case config.ProviderProtocolOpenAIResponses:
+		return ProviderOpenAI, EndpointOpenAIResponses, nil
+	case config.ProviderProtocolGoogle:
+		return ProviderGoogle, EndpointGoogleGenerateContent, nil
+	default:
+		return "", "", fmt.Errorf("%w: protocol %q", ErrUnsupportedProvider, proto)
 	}
 }
 

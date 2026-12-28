@@ -46,16 +46,33 @@ llm_proxy:
     - "/v1beta/models/{model}:generateContent"
     - "/v1beta/models/{model}:streamGenerateContent"
   providers:
-    # Single-provider-capable default: API key env vars are only required for providers referenced by enabled model aliases
+    # Arbitrary named providers mapped to wire protocols (anthropic | openai_chat | openai_responses | google).
+    # Single-provider-capable default: credentials are only required for providers referenced by enabled model aliases.
+    # auth_mode: api_key (default) | none (explicit keyless local Ollama/vLLM) | oauth_rotating (host-proxied rotating token via atomic.Pointer).
     anthropic:
+      protocol: "anthropic"
       base_url: "https://api.anthropic.com"
+      auth_mode: "api_key"
       api_key_env: "ANTHROPIC_API_KEY"
     openai:
+      protocol: "openai_responses"
       base_url: "https://api.openai.com/v1"
+      auth_mode: "api_key"
       api_key_env: "OPENAI_API_KEY"
     google:
+      protocol: "google"
       base_url: "https://generativelanguage.googleapis.com"
+      auth_mode: "api_key"
       api_key_env: "GEMINI_API_KEY"
+    openrouter:
+      protocol: "openai_chat"
+      base_url: "https://openrouter.ai/api/v1"
+      auth_mode: "api_key"
+      api_key_env: "OPENROUTER_API_KEY"
+    local_ollama:
+      protocol: "openai_chat"
+      base_url: "http://127.0.0.1:11434/v1"
+      auth_mode: "none"
 
 registry_proxy:
   # Slice 4+ (Task 4.2b): Host GET-only allowlisted package proxy bound ONLY on factory_writer_net (never on factory_untrusted_net)

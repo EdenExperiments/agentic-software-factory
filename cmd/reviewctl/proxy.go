@@ -15,9 +15,12 @@ import (
 )
 
 const (
-	defaultAnthropicBaseURL = "https://api.anthropic.com"
-	defaultOpenAIBaseURL    = "https://api.openai.com"
-	defaultGoogleBaseURL    = "https://generativelanguage.googleapis.com"
+	defaultAnthropicBaseURL  = "https://api.anthropic.com"
+	defaultOpenAIBaseURL     = "https://api.openai.com/v1"
+	defaultGoogleBaseURL     = "https://generativelanguage.googleapis.com"
+	defaultOpenRouterBaseURL = "https://openrouter.ai/api/v1"
+	defaultLocalOllamaURL    = "http://127.0.0.1:11434/v1"
+	maxCLIAliasHops          = 4
 )
 
 // EmbeddedProxyConfig configures an ephemeral loopback DualBridgeProxy paired
@@ -65,6 +68,19 @@ func DefaultModelAliases() map[string]string {
 	}
 }
 
+// ResolveModelAlias expands known model aliases (up to 4 hops) into canonical refs.
+func ResolveModelAlias(raw string, aliases map[string]string) string {
+	cur := strings.TrimSpace(raw)
+	for hop := 0; cur != "" && hop < maxCLIAliasHops; hop++ {
+		next, ok := aliases[cur]
+		if !ok || strings.TrimSpace(next) == "" {
+			break
+		}
+		cur = strings.TrimSpace(next)
+	}
+	return cur
+}
+
 // ResolveProvidersFromEnv discovers configured LLM providers from environment
 // variables, optionally overriding the base URL for local/proxy testing.
 func ResolveProvidersFromEnv(getenv func(string) string, overrideBaseURL string) map[metering.Provider]llmproxy.ProviderUpstreamConfig {
@@ -90,6 +106,51 @@ func ResolveProvidersFromEnv(getenv func(string) string, overrideBaseURL string)
 			APIKey:  key,
 		}
 	}
+	if key := strings.TrimSpace(getenv("OPENROUTER_API_KEY")); key != "" {
+		out["openrouter"] = llmproxy.ProviderUpstreamConfig{
+			Protocol: config.ProviderProtocolOpenAIChat,
+			BaseURL:  pickBaseURL(overrideBaseURL, defaultOpenRouterBaseURL),
+			APIKey:   key,
+		}
+	}
+	if base := firstNonEmptyStr(getenv("OLLAMA_BASE_URL"), getenv("LOCAL_OLLAMA_BASE_URL")); base != "" {
+		out["local_ollama"] = llmproxy.ProviderUpstreamConfig{
+			Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, base), AuthMode: config.ProviderAuthModeNone,
+		}
+	}
+	if base := firstNonEmptyStr(getenv("VLLM_BASE_URL"), getenv("LOCAL_VLLM_BASE_URL")); base != "" {
+		out["local_vllm"] = llmproxy.ProviderUpstreamConfig{
+			Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, base), AuthMode: config.ProviderAuthModeNone,
+		}
+	}
+	return out
+}
+
+// ResolveReviewProviders discovers env providers and registers explicit keyless
+// local Ollama/vLLM providers when targeted via --model and --upstream-url.
+func ResolveReviewProviders(getenv func(string) string, overrideBaseURL, modelOverride string) map[metering.Provider]llmproxy.ProviderUpstreamConfig {
+	out := ResolveProvidersFromEnv(getenv, overrideBaseURL)
+	if out == nil {
+		out = make(map[metering.Provider]llmproxy.ProviderUpstreamConfig)
+	}
+	provName, _, hasSlash := strings.Cut(strings.TrimSpace(modelOverride), "/")
+	if !hasSlash {
+		return out
+	}
+	name := strings.ToLower(strings.TrimSpace(provName))
+	prov := metering.Provider(name)
+	if _, exists := out[prov]; exists {
+		return out
+	}
+	if name == "local_ollama" || name == "ollama" {
+		out[prov] = llmproxy.ProviderUpstreamConfig{
+			Protocol: config.ProviderProtocolOpenAIChat, BaseURL: pickBaseURL(overrideBaseURL, defaultLocalOllamaURL), AuthMode: config.ProviderAuthModeNone,
+		}
+	} else if (name == "local_vllm" || name == "vllm") && strings.TrimSpace(overrideBaseURL) != "" {
+		out[prov] = llmproxy.ProviderUpstreamConfig{
+			Protocol: config.ProviderProtocolOpenAIChat, BaseURL: strings.TrimSpace(overrideBaseURL), AuthMode: config.ProviderAuthModeNone,
+		}
+	}
 	return out
 }
 
@@ -104,7 +165,7 @@ func pickBaseURL(override, fallback string) string {
 // and DirectCompletionClient backed by a shared MemoryBudgetPort.
 func StartEmbeddedProxy(ctx context.Context, cfg EmbeddedProxyConfig) (*EmbeddedProxy, error) {
 	if len(cfg.Providers) == 0 {
-		return nil, errors.New("no LLM provider credentials configured (set ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY)")
+		return nil, errors.New("no LLM provider credentials configured (set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or OLLAMA_BASE_URL/VLLM_BASE_URL)")
 	}
 	budget, err := NewMemoryBudgetPort(MemoryBudgetConfig{
 		TaskCapUSD:        cfg.MaxCostUSD,

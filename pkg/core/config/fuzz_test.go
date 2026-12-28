@@ -4,6 +4,7 @@ import "testing"
 
 func FuzzParseDaemonConfig(f *testing.F) {
 	f.Add([]byte(exampleDaemonYAML))
+	f.Add([]byte(exampleDaemonYAML + "\nx-meta:\n  env: dev\n"))
 	f.Add([]byte("version: 1\n"))
 	f.Add([]byte(""))
 	f.Add([]byte("unknown: [1, 2, 3]"))
@@ -25,6 +26,7 @@ func FuzzParseDaemonConfig(f *testing.F) {
 func FuzzParseRepoConfig(f *testing.F) {
 	f.Add([]byte(""))
 	f.Add([]byte("version: 1\nbranching:\n  mode: direct\n"))
+	f.Add([]byte("x-owner: platform\nversion: 1\nreview:\n  max_rounds: 2\n"))
 	f.Add([]byte("version: 1\nissue_contract:\n  mode: lightweight\nexecution:\n  pre_write_triage:\n    enabled: false\n"))
 	f.Add([]byte("version: 1\nreview:\n  max_rounds: 99\n"))
 
