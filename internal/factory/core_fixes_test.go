@@ -465,24 +465,14 @@ func TestImmutableFactoryYMLSnapshot_AndRepoTokenPusher(t *testing.T) {
 	ff.SeedRepository(forge.Repository{ID: repo, FullName: repo.String(), DefaultBranch: "main", Visibility: forge.VisibilityPrivate, Private: true})
 	ff.SetUserPermission(repo, "alice", forge.PermissionWrite)
 	capBackend := &captureClaimBackend{MemoryBackend: NewMemoryBackend(MemoryBackendConfig{SyncDispatch: true})}
-	svc, err := NewService(ServiceConfig{DaemonConfig: daemonCfg, Backend: capBackend, GitForge: ff, WorkTracker: ff, Agent: agentfake.NewFakeAgentAdapter(agentfake.Config{}), Budget: budget, OpsState: opsState, DryRun: true, DataDir: daemonCfg.DataDir})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
+	svc, _ := NewService(ServiceConfig{DaemonConfig: daemonCfg, Backend: capBackend, GitForge: ff, WorkTracker: ff, Agent: agentfake.NewFakeAgentAdapter(agentfake.Config{}), Budget: budget, OpsState: opsState, DryRun: true, DataDir: daemonCfg.DataDir})
 	ff.SeedFile(repo, "main", "factory.yml", []byte("version: 1\nsandbox:\n  image: \"ghcr.io/your-org/factory-sandbox-go@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nquality:\n  max_diff_lines: 333\n  owning_paths_enforcement: strict\nreview:\n  max_rounds: 2\n"))
 	ff.SetActor(forge.User{ID: 77, Login: "alice"})
-	issue, err := ff.CreateIssue(ctx, repo, "[Task]: Snapshot test", "## Summary / Goal\nVerify claim snapshot\n\n## Scope & Owning Paths\n- `pkg/calc/**`\n\n## Acceptance Criteria\n- AC-1: Immutable\n\n## Verification\n- `go test ./...`\n\n## Out of Scope\n- cmd/**\n", []string{"change:feat", workflow.LabelReady})
-	if err != nil {
-		t.Fatalf("CreateIssue: %v", err)
-	}
-	if err := svc.Emit(ctx, ingress.DomainEvent{ID: "ev-snap", Type: ingress.EventIssueOpened, Source: ingress.SourcePoller, Repo: repo, IssueNumber: issue.Number, Actor: forge.User{ID: 77, Login: "alice"}, OccurredAt: time.Now().UTC(), Issue: &issue}); err != nil {
-		t.Fatalf("Emit: %v", err)
-	}
-	if len(capBackend.captured) != 1 || len(capBackend.captured[0].ConfigSnapshotJSON) == 0 {
-		t.Fatalf("expected 1 claimed job with ConfigSnapshotJSON, got %+v", capBackend.captured)
+	issue, _ := ff.CreateIssue(ctx, repo, "[Task]: Snapshot test", "## Summary / Goal\nVerify\n\n## Scope & Owning Paths\n- `pkg/calc/**`\n\n## Acceptance Criteria\n- AC-1: Immutable\n\n## Verification\n- `go test ./...`\n\n## Out of Scope\n- cmd/**\n", []string{"change:feat", workflow.LabelReady})
+	if err := svc.Emit(ctx, ingress.DomainEvent{ID: "ev-snap", Type: ingress.EventIssueOpened, Source: ingress.SourcePoller, Repo: repo, IssueNumber: issue.Number, Actor: forge.User{ID: 77, Login: "alice"}, OccurredAt: time.Now().UTC(), Issue: &issue}); err != nil || len(capBackend.captured) != 1 || len(capBackend.captured[0].ConfigSnapshotJSON) == 0 {
+		t.Fatalf("Emit/claim snapshot failed: err=%v captured=%+v", err, capBackend.captured)
 	}
 	claimed := capBackend.captured[0]
-
 	ff.SeedFile(repo, "main", "factory.yml", []byte("version: 1\nunknown_drifted_key: true\nquality:\n  max_diff_lines: 9999\n"))
 	if st, skip, err := svc.initEpisodeState(ctx, claimed); err != nil || skip || st.repoCfg.Quality.MaxDiffLines != 333 || st.repoCfg.Quality.OwningPathsEnforcement != "strict" || st.repoCfg.Review.MaxRounds != 2 {
 		t.Fatalf("episode config drifted: skip=%v err=%v st=%+v", skip, err, st)
@@ -497,8 +487,7 @@ func TestImmutableFactoryYMLSnapshot_AndRepoTokenPusher(t *testing.T) {
 	}
 	wantRepo, sentinelErr := forge.RepoID{Owner: "org-two", Name: "service-b"}, errors.New("stop-after-auth")
 	var gotRepo forge.RepoID
-	pusher := NewRepoAskPassGitPusher(func(_ context.Context, r forge.RepoID) (string, error) { gotRepo = r; return "", sentinelErr }, nil)
-	if err := pusher.Push(ctx, PushRequest{Repo: wantRepo, RepoDir: t.TempDir(), RemoteURL: "https://github.com/org-two/service-b.git", Branch: "feat/1"}); !errors.Is(err, sentinelErr) || gotRepo != wantRepo {
+	if err := NewRepoAskPassGitPusher(func(_ context.Context, r forge.RepoID) (string, error) { gotRepo = r; return "", sentinelErr }, nil).Push(ctx, PushRequest{Repo: wantRepo, RepoDir: t.TempDir(), RemoteURL: "https://github.com/org-two/service-b.git", Branch: "feat/1"}); !errors.Is(err, sentinelErr) || gotRepo != wantRepo {
 		t.Fatalf("RepoTokenProvider got repo=%+v err=%v", gotRepo, err)
 	}
 }

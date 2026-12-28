@@ -123,17 +123,11 @@ func withRepoScope(ctx context.Context, repo forge.RepoID) context.Context {
 }
 
 func extractRepoFromAPIURL(rawURL string) (forge.RepoID, bool) {
-	pathStr := rawURL
-	if strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://") {
-		parsed, err := url.Parse(rawURL)
-		if err != nil {
-			return forge.RepoID{}, false
-		}
-		pathStr = parsed.EscapedPath()
-	} else if idx := strings.IndexByte(pathStr, '?'); idx >= 0 {
-		pathStr = pathStr[:idx]
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return forge.RepoID{}, false
 	}
-	rest, ok := strings.CutPrefix(strings.TrimPrefix(pathStr, "/"), "repos/")
+	rest, ok := strings.CutPrefix(strings.TrimPrefix(parsed.EscapedPath(), "/"), "repos/")
 	parts := strings.SplitN(rest, "/", 3)
 	if !ok || len(parts) < 2 {
 		return forge.RepoID{}, false
@@ -279,9 +273,13 @@ func readAPIError(resp *http.Response) *APIError {
 		Message string `json:"message"`
 	}
 	_ = json.Unmarshal(snippet, &parsed)
+	msg := parsed.Message
+	if resp.StatusCode == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(raw), "own pull request") && !strings.Contains(strings.ToLower(msg), "own pull request") {
+		msg = strings.TrimSpace(msg + ": " + raw)
+	}
 	return &APIError{
 		StatusCode: resp.StatusCode,
-		Message:    parsed.Message,
+		Message:    msg,
 		Body:       raw,
 	}
 }
@@ -612,8 +610,11 @@ func (c *Client) SubmitPRReview(ctx context.Context, repo forge.RepoID, number i
 	if err == nil {
 		return created.toForge(number), nil
 	}
-	if c.auth.Mode().IsPAT() && isSelfReviewRejection(err) {
-		return c.submitPATSelfReviewFallback(ctx, repo, number, input)
+	if isSelfReviewRejection(err) {
+		if c.auth.Mode().IsPAT() && isSelfReviewActionEvent(input.Event) {
+			return c.submitPATSelfReviewFallback(ctx, repo, number, input)
+		}
+		return forge.Review{}, err
 	}
 
 	if !isStatus(err, http.StatusUnprocessableEntity) || len(input.Comments) == 0 {
@@ -626,7 +627,7 @@ func (c *Client) SubmitPRReview(ctx context.Context, repo forge.RepoID, number i
 
 	var retried ghReview
 	if _, _, retryErr := c.doJSON(ctx, http.MethodPost, endpoint, buildReviewPayload(fallback, false), &retried, nil, true); retryErr != nil {
-		if c.auth.Mode().IsPAT() && isSelfReviewRejection(retryErr) {
+		if c.auth.Mode().IsPAT() && isSelfReviewRejection(retryErr) && isSelfReviewActionEvent(input.Event) {
 			return c.submitPATSelfReviewFallback(ctx, repo, number, input)
 		}
 		return forge.Review{}, retryErr
@@ -634,12 +635,14 @@ func (c *Client) SubmitPRReview(ctx context.Context, repo forge.RepoID, number i
 	return retried.toForge(number), nil
 }
 
+func isSelfReviewActionEvent(event string) bool {
+	ev := strings.ToUpper(strings.TrimSpace(event))
+	return ev == "REQUEST_CHANGES" || ev == "APPROVE"
+}
+
 func isSelfReviewRejection(err error) bool {
 	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity {
-		return false
-	}
-	return strings.Contains(strings.ToLower(apiErr.Message+" "+apiErr.Body), "own pull request")
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(apiErr.Message+" "+apiErr.Body), "own pull request")
 }
 
 func (c *Client) submitPATSelfReviewFallback(ctx context.Context, repo forge.RepoID, number int64, input forge.PRReviewInput) (forge.Review, error) {
@@ -656,19 +659,14 @@ func (c *Client) submitPATSelfReviewFallback(ctx context.Context, repo forge.Rep
 	if err != nil {
 		return forge.Review{}, fmt.Errorf("pat self-review fallback comment: %w", err)
 	}
-	addLbl, remLbl, state := "", "", "COMMENTED"
-	switch event {
-	case "REQUEST_CHANGES":
+	addLbl, remLbl, state := labelReviewApproved, labelChangesRequested, "APPROVED"
+	if event == "REQUEST_CHANGES" {
 		addLbl, remLbl, state = labelChangesRequested, labelReviewApproved, "CHANGES_REQUESTED"
-	case "APPROVE":
-		addLbl, remLbl, state = labelReviewApproved, labelChangesRequested, "APPROVED"
 	}
-	if addLbl != "" {
-		if err := c.AddLabels(ctx, repo, number, []string{addLbl}); err != nil {
-			return forge.Review{}, fmt.Errorf("pat self-review fallback add label: %w", err)
-		}
-		_ = c.RemoveLabel(ctx, repo, number, remLbl)
+	if err := c.AddLabels(ctx, repo, number, []string{addLbl}); err != nil {
+		return forge.Review{}, fmt.Errorf("pat self-review fallback add label: %w", err)
 	}
+	_ = c.RemoveLabel(ctx, repo, number, remLbl)
 	return forge.Review{ID: cm.ID, PRNumber: number, Author: cm.Author, State: state, Body: cm.Body, CommitID: input.CommitID, SubmittedAt: cm.UpdatedAt, HTMLURL: cm.HTMLURL}, nil
 }
 

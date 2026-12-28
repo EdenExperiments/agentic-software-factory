@@ -521,12 +521,10 @@ func TestParseDaemonConfig_DefaultedLanesAndInstallationID(t *testing.T) {
 	t.Parallel()
 	lanesBlock := "  lanes:\n    writer: 1\n    reviewer: 2\n    pr_review: 1\n    critic: 2\n    intake: 1\n    revise: 1\n    ci_fix: 1\n    rebase: 1\n"
 	wantDefaults := DefaultConcurrencyLanes()
-	partial, err := ParseDaemonConfig([]byte(strings.Replace(exampleDaemonYAML, lanesBlock, "  lanes:\n    writer: 3\n    critic: 4\n", 1)))
-	if err != nil || partial.Concurrency.Lanes[LaneWriter] != 3 || partial.Concurrency.Lanes[LaneCritic] != 4 || partial.Concurrency.Lanes[LaneRebase] != wantDefaults[LaneRebase] {
+	if partial, err := ParseDaemonConfig([]byte(strings.Replace(exampleDaemonYAML, lanesBlock, "  lanes:\n    writer: 3\n    critic: 4\n", 1))); err != nil || partial.Concurrency.Lanes[LaneWriter] != 3 || partial.Concurrency.Lanes[LaneCritic] != 4 || partial.Concurrency.Lanes[LaneRebase] != wantDefaults[LaneRebase] {
 		t.Fatalf("partial lanes = %+v err=%v", partial.Concurrency.Lanes, err)
 	}
-	omitted, err := ParseDaemonConfig([]byte(strings.Replace(exampleDaemonYAML, lanesBlock, "", 1)))
-	if err != nil || !reflect.DeepEqual(omitted.Concurrency.Lanes, wantDefaults) {
+	if omitted, err := ParseDaemonConfig([]byte(strings.Replace(exampleDaemonYAML, lanesBlock, "", 1))); err != nil || !reflect.DeepEqual(omitted.Concurrency.Lanes, wantDefaults) {
 		t.Fatalf("omitted lanes = %+v (err=%v), want %+v", omitted.Concurrency.Lanes, err, wantDefaults)
 	}
 	if _, err := ParseDaemonConfig([]byte(strings.Replace(exampleDaemonYAML, lanesBlock, "  lanes:\n    writer: 0\n", 1))); err == nil {
@@ -535,9 +533,8 @@ func TestParseDaemonConfig_DefaultedLanesAndInstallationID(t *testing.T) {
 	if err := validateDaemonConcurrency(ConcurrencyConfig{MaxActiveContainers: 2, PerRepoMaxActive: 1, Lanes: map[Lane]int{LaneWriter: 1}}); err == nil {
 		t.Fatal("expected direct validateDaemonConcurrency to reject missing canonical lanes")
 	}
-	for _, want := range []int64{987654, 0} {
-		raw := strings.Replace(exampleDaemonYAML, "    enabled: true\n", "    enabled: true\n    installation_id: "+strings.TrimSpace(map[int64]string{987654: "987654", 0: "0"}[want])+"\n", 1)
-		if cfg, err := ParseDaemonConfig([]byte(raw)); err != nil || cfg.EnrolledRepos[0].InstallationID != want {
+	for want, s := range map[int64]string{987654: "987654", 0: "0"} {
+		if cfg, err := ParseDaemonConfig([]byte(strings.Replace(exampleDaemonYAML, "    enabled: true\n", "    enabled: true\n    installation_id: "+s+"\n", 1))); err != nil || cfg.EnrolledRepos[0].InstallationID != want {
 			t.Fatalf("installation_id=%d: %+v err=%v", want, cfg.EnrolledRepos, err)
 		}
 	}
@@ -554,12 +551,8 @@ func TestRepoConfigSnapshot_RoundTripAndFailClosed(t *testing.T) {
 	}
 	orig.Quality.ProtectedPaths[0] = "mutated/**"
 	orig.Execution.Lanes[LaneWriter] = LaneExecutionConfig{Adapter: AdapterACP, Model: "fast", Timeout: Duration(time.Minute)}
-	decoded, err := UnmarshalRepoConfigSnapshot(raw)
-	if err != nil || decoded.Quality.MaxDiffLines != 777 || decoded.Quality.OwningPathsEnforcement != "strict" || decoded.Quality.MutationTimeout.Std() != 90*time.Second || decoded.Review.MaxRounds != 4 {
-		t.Fatalf("decoded mismatch: %+v err=%v", decoded, err)
-	}
-	if decoded.Quality.ProtectedPaths[0] == "mutated/**" || decoded.Execution.Lanes[LaneWriter].Adapter != AdapterOpenCode {
-		t.Fatal("snapshot mutated through caller reference")
+	if dec, err := UnmarshalRepoConfigSnapshot(raw); err != nil || dec.Quality.MaxDiffLines != 777 || dec.Quality.OwningPathsEnforcement != "strict" || dec.Quality.MutationTimeout.Std() != 90*time.Second || dec.Review.MaxRounds != 4 || dec.Quality.ProtectedPaths[0] == "mutated/**" || dec.Execution.Lanes[LaneWriter].Adapter != AdapterOpenCode {
+		t.Fatalf("decoded snapshot mismatch: %+v err=%v", dec, err)
 	}
 	badCfg := DefaultRepoConfig()
 	badCfg.Version = 2
@@ -578,10 +571,7 @@ func TestRepoConfigSnapshot_RoundTripAndFailClosed(t *testing.T) {
 	innerJSON, _ := json.Marshal(invalidInner)
 	sum := sha256.Sum256(innerJSON)
 	signedBadInner, _ := json.Marshal(RepoConfigSnapshot{Version: RepoConfigSnapshotVersion, Digest: hex.EncodeToString(sum[:]), Config: invalidInner})
-	for _, bad := range [][]byte{
-		[]byte(" "), []byte("{bad"), []byte(`{"version":1,"digest":"` + env.Digest + `","extra":1,"config":{}}`),
-		append(append([]byte(nil), raw...), []byte(` {}`)...), badVerBytes, badDigBytes, tamperedBytes, signedBadInner,
-	} {
+	for _, bad := range [][]byte{[]byte(" "), []byte("{bad"), []byte(`{"version":1,"digest":"` + env.Digest + `","extra":1,"config":{}}`), append(append([]byte(nil), raw...), []byte(` {}`)...), badVerBytes, badDigBytes, tamperedBytes, signedBadInner} {
 		if _, err := UnmarshalRepoConfigSnapshot(bad); err == nil {
 			t.Fatalf("expected UnmarshalRepoConfigSnapshot error for %s", string(bad))
 		}

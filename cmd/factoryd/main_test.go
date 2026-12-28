@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +36,7 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	forgefake "github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge/github"
+	"github.com/EdenExperiments/agentic-software-factory/internal/ingress"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
 	"github.com/EdenExperiments/agentic-software-factory/internal/ops"
@@ -517,16 +517,8 @@ func TestURLAndPollHelpers(t *testing.T) {
 		{Owner: "c", Name: "d", Enabled: true, ActivePollInterval: config.Duration(15 * time.Second), IdlePollInterval: config.Duration(60 * time.Second)},
 		{Owner: "e", Name: "f", Enabled: true, ActivePollInterval: config.Duration(5 * time.Second), IdlePollInterval: config.Duration(30 * time.Second)},
 	})
-	if len(intervals) != 2 {
-		t.Fatalf("expected 2 enabled repo intervals, got %+v", intervals)
-	}
-	cd := intervals[forge.RepoID{Owner: "c", Name: "d"}]
-	ef := intervals[forge.RepoID{Owner: "e", Name: "f"}]
-	if cd.Active != 15*time.Second || cd.Idle != 60*time.Second {
-		t.Fatalf("unexpected c/d poll intervals: %+v", cd)
-	}
-	if ef.Active != 5*time.Second || ef.Idle != 30*time.Second {
-		t.Fatalf("unexpected e/f poll intervals: %+v", ef)
+	if cd, ef := intervals[forge.RepoID{Owner: "c", Name: "d"}], intervals[forge.RepoID{Owner: "e", Name: "f"}]; len(intervals) != 2 || cd.Active != 15*time.Second || cd.Idle != 60*time.Second || ef.Active != 5*time.Second || ef.Idle != 30*time.Second {
+		t.Fatalf("unexpected per-repo poll intervals: %+v", intervals)
 	}
 
 	repos := enabledEnrolledRepos([]config.EnrolledRepoConfig{
@@ -714,13 +706,10 @@ func TestLateEpisodeWorkerDelegation(t *testing.T) {
 }
 
 type capturePathAEnqueuer struct {
-	mu   sync.Mutex
 	reqs []reviewservice.PathAReviewRequest
 }
 
 func (e *capturePathAEnqueuer) EnqueuePathAReview(_ context.Context, req reviewservice.PathAReviewRequest) (int64, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.reqs = append(e.reqs, req)
 	return int64(len(e.reqs)), nil
 }
@@ -729,36 +718,19 @@ func TestOI2_ReviewStackWiresRiverPathAEnqueuerAndIngressFanOut(t *testing.T) {
 	t.Parallel()
 	ctx, env, classifier := context.Background(), newSmokeEndToEndEnv(t), secretclassifier.New()
 	env.cfg.GitHub.Webhook = config.WebhookConfig{Enabled: true, SecretEnv: "TEST_WH_SECRET", ListenAddr: "127.0.0.1:0"}
-
 	pgStack, err := buildReviewServiceStack(reviewStackInput{DaemonCfg: env.cfg, ReviewPool: newLazyTestPool(t), Forge: env.ff, Tracker: env.ff, Redactor: classifier, Logger: env.logger})
-	if err != nil || pgStack.storeMode != "postgres" || pgStack.riverHost == nil {
+	if _, ok := pgStack.enqueuer.(*reviewservice.RiverPathAEnqueuer); err != nil || pgStack.storeMode != "postgres" || pgStack.riverHost == nil || !ok {
 		t.Fatalf("buildReviewServiceStack(postgres): stack=%+v err=%v", pgStack, err)
-	}
-	if _, ok := pgStack.enqueuer.(*reviewservice.RiverPathAEnqueuer); !ok {
-		t.Fatalf("expected *reviewservice.RiverPathAEnqueuer, got %T", pgStack.enqueuer)
 	}
 
 	trackedPR := int64(50)
 	_, _ = env.backend.UpsertTask(ctx, durable.Task{TaskID: "task-pr-50", Repo: env.repo.String(), IssueNumber: 5, Status: workflow.StateReadyForReview, PRNumber: &trackedPR, ClaimEpoch: 1})
 	enq, revStore := &capturePathAEnqueuer{}, reviewservice.NewMemoryStore()
-	revSvc, err := reviewservice.NewService(reviewservice.ServiceConfig{
-		Store: revStore, Engine: stubPathAEngine{}, Forge: env.ff, Tracker: env.ff, Enqueuer: enq, Redactor: classifier, Logger: env.logger, FactoryBotLogins: []string{"factory-bot[bot]"},
-	})
-	if err != nil {
-		t.Fatalf("reviewservice.NewService: %v", err)
-	}
-	if _, err := revSvc.Review(ctx, reviewengine.ReviewRequest{RepoFullName: env.repo.String(), PRNumber: 42, BaseSHA: "base-42", HeadSHA: "sha-42-open", Mode: reviewengine.ReviewModePROnly}); err != nil {
-		t.Fatalf("seed PR #42 review: %v", err)
-	}
-	poller, err := buildIngressPoller(env.cfg, env.ff, &liveOpsDeps{}, env.svc, env.logger, revSvc)
-	if err != nil {
-		t.Fatalf("buildIngressPoller: %v", err)
-	}
+	revSvc, _ := reviewservice.NewService(reviewservice.ServiceConfig{Store: revStore, Engine: stubPathAEngine{}, Forge: env.ff, Tracker: env.ff, Enqueuer: enq, Redactor: classifier, Logger: env.logger, FactoryBotLogins: []string{"factory-bot[bot]"}})
+	_, _ = revSvc.Review(ctx, reviewengine.ReviewRequest{RepoFullName: env.repo.String(), PRNumber: 42, BaseSHA: "base-42", HeadSHA: "sha-42-open", Mode: reviewengine.ReviewModePROnly})
+	poller, _ := buildIngressPoller(env.cfg, env.ff, &liveOpsDeps{}, env.svc, env.logger, revSvc)
 	whSecret := "oi2-test-secret"
-	whSrv, err := buildOptionalWebhookServer(env.cfg, func(k string) string { return map[string]string{"TEST_WH_SECRET": whSecret}[k] }, &liveOpsDeps{}, env.svc, revSvc)
-	if err != nil || whSrv == nil {
-		t.Fatalf("buildOptionalWebhookServer: srv=%v err=%v", whSrv, err)
-	}
+	whSrv, _ := buildOptionalWebhookServer(env.cfg, func(k string) string { return map[string]string{"TEST_WH_SECRET": whSecret}[k] }, &liveOpsDeps{}, env.svc, revSvc)
 
 	now := time.Now().UTC()
 	env.ff.SeedPullRequest(env.repo, forge.PullRequest{Number: 42, State: "open", HeadRef: "feat/ext", HeadSHA: "sha-42-open", BaseRef: "main", Author: forge.User{Login: "alice"}, CreatedAt: now, UpdatedAt: now})
@@ -783,23 +755,36 @@ func TestOI2_ReviewStackWiresRiverPathAEnqueuerAndIngressFanOut(t *testing.T) {
 			t.Fatalf("webhook %s status=%d body=%s", wh[1], rec.Code, rec.Body.String())
 		}
 	}
-	if len(enq.reqs) != 3 || enq.reqs[0].HeadSHA != "sha-42-open" || enq.reqs[1].HeadSHA != "sha-42-sync" || enq.reqs[2].TriggerActor != "alice" {
-		t.Fatalf("unexpected enqueued Path A requests: %+v", enq.reqs)
+	prRec, ok, _ := revStore.GetPRReviewByKey(ctx, reviewengine.PathAIdempotencyKey(env.repo.String(), 42, "sha-42-open"))
+	if ratings, err := revStore.ListFeedbackRatingsByReview(ctx, prRec.ReviewID); !ok || err != nil || len(enq.reqs) != 3 || enq.reqs[0].HeadSHA != "sha-42-open" || enq.reqs[1].HeadSHA != "sha-42-sync" || enq.reqs[2].TriggerActor != "alice" || len(ratings) != 1 || ratings[0].Rating != string(reviewengine.RatingUseful) || ratings[0].Rater != "alice" {
+		t.Fatalf("OI-2 fan-out mismatch: reqs=%+v ratings=%+v err=%v", enq.reqs, ratings, err)
 	}
-	prRec, ok, err := revStore.GetPRReviewByKey(ctx, reviewengine.PathAIdempotencyKey(env.repo.String(), 42, "sha-42-open"))
-	if err != nil || !ok {
-		t.Fatalf("GetPRReviewByKey: ok=%v err=%v", ok, err)
+	failSink := &fanOutEventSink{factoryTracker: failingTrackerReader{err: errors.New("db down")}, reviewSink: revSvc}
+	if err := failSink.Emit(ctx, ingress.DomainEvent{Type: ingress.EventPullRequestOpened, Repo: env.repo, PRNumber: 77, HeadSHA: "sha-77"}); err == nil || len(enq.reqs) != 3 {
+		t.Fatalf("expected fail-closed fanOutEventSink: err=%v reqs=%d", err, len(enq.reqs))
 	}
-	if ratings, err := revStore.ListFeedbackRatingsByReview(ctx, prRec.ReviewID); err != nil || len(ratings) != 1 || ratings[0].Rating != string(reviewengine.RatingUseful) || ratings[0].Rater != "alice" {
-		t.Fatalf("unexpected webhook feedback ratings: %+v err=%v", ratings, err)
+	var gotRepo forge.RepoID
+	stopErr := errors.New("stop-rebase-token")
+	runner := sweeps.NewRepoLocalGitRebaseRunner(func(_ context.Context, r forge.RepoID) (string, error) { gotRepo = r; return "", stopErr }, nil, nil)
+	if _, _, err := runner.RemoteBranchSHA(ctx, sweeps.RebaseRequest{Repo: "org-two/service-b", RepoDir: t.TempDir(), RemoteURL: "https://github.com/org-two/service-b.git", Branch: "feat/1"}); !errors.Is(err, stopErr) || gotRepo != (forge.RepoID{Owner: "org-two", Name: "service-b"}) {
+		t.Fatalf("RemoteBranchSHA repo token: got repo=%+v err=%v", gotRepo, err)
 	}
+	if err := runner.PushWithLease(ctx, sweeps.PushLeaseRequest{Repo: "org-three/service-c", RepoDir: t.TempDir(), RemoteURL: "https://github.com/org-three/service-c.git", Branch: "feat/2", ExpectedRemoteSHA: strings.Repeat("a", 40)}); !errors.Is(err, stopErr) || gotRepo != (forge.RepoID{Owner: "org-three", Name: "service-c"}) {
+		t.Fatalf("PushWithLease repo token: got repo=%+v err=%v", gotRepo, err)
+	}
+}
+
+type failingTrackerReader struct {
+	ingress.TrackerStateReader
+	err error
+}
+
+func (f failingTrackerReader) IsTrackedPR(context.Context, forge.RepoID, int64) (bool, error) {
+	return false, f.err
 }
 
 type stubPathAEngine struct{}
 
 func (stubPathAEngine) Review(_ context.Context, req reviewengine.ReviewRequest) (reviewengine.ReviewVerdict, error) {
-	return reviewengine.ReviewVerdict{
-		SchemaVersion: reviewengine.SchemaVersion, Mode: req.Mode, OverallSeverity: reviewengine.SeverityLow, Decision: reviewengine.DecisionApprove,
-		Findings: []reviewengine.Finding{{ID: "F-01", Fingerprint: "fp-oi2-1", Lens: reviewengine.LensCorrectness, Severity: reviewengine.SeverityLow, File: "main.go", Line: 10, Title: "Sample"}},
-	}, nil
+	return reviewengine.ReviewVerdict{SchemaVersion: reviewengine.SchemaVersion, Mode: req.Mode, OverallSeverity: reviewengine.SeverityLow, Decision: reviewengine.DecisionApprove, Findings: []reviewengine.Finding{{ID: "F-01", Fingerprint: "fp-oi2-1", Lens: reviewengine.LensCorrectness, Severity: reviewengine.SeverityLow, File: "main.go", Line: 10, Title: "Sample"}}}, nil
 }

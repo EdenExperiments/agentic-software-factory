@@ -105,33 +105,37 @@ func (p *ReviewPublisher) PublishVerdict(
 		res.InlineCommentsPosted = len(inlineComments)
 	}
 
-	if p.tracker != nil {
-		cm, err := p.tracker.UpsertMarkerComment(ctx, repo, prNumber, ReviewMarker, reviewBody)
-		if err != nil {
-			return res, fmt.Errorf("upsert marker comment: %w", err)
-		}
-		res.MarkerCommentID = cm.ID
-		if usedSelfReview {
-			lbl, err := p.applySelfReviewFallbackLabel(ctx, repo, prNumber, verdict.Decision)
-			if err != nil {
-				return res, err
-			}
-			res.SelfReviewLabel = lbl
-		}
+	if err := p.publishMarkerAndLabel(ctx, repo, prNumber, reviewBody, verdict.Decision, usedSelfReview, &res); err != nil {
+		return res, err
 	}
 	return res, nil
 }
 
-func (p *ReviewPublisher) applySelfReviewFallbackLabel(ctx context.Context, repo forge.RepoID, prNumber int64, decision reviewengine.Decision) (string, error) {
+func (p *ReviewPublisher) publishMarkerAndLabel(ctx context.Context, repo forge.RepoID, prNumber int64, body string, decision reviewengine.Decision, usedSelfReview bool, res *PublishResult) error {
+	if usedSelfReview && p.tracker == nil {
+		return errors.New("pat self-review fallback requires tracker for marker comment and label")
+	}
+	if p.tracker == nil {
+		return nil
+	}
+	cm, err := p.tracker.UpsertMarkerComment(ctx, repo, prNumber, ReviewMarker, body)
+	if err != nil {
+		return fmt.Errorf("upsert marker comment: %w", err)
+	}
+	res.MarkerCommentID = cm.ID
+	if !usedSelfReview {
+		return nil
+	}
 	addLbl, remLbl := LabelReviewApproved, LabelChangesRequested
 	if decision == reviewengine.DecisionSendBack {
 		addLbl, remLbl = LabelChangesRequested, LabelReviewApproved
 	}
 	if err := p.tracker.AddLabels(ctx, repo, prNumber, []string{addLbl}); err != nil {
-		return "", fmt.Errorf("apply pat self-review fallback label: %w", err)
+		return fmt.Errorf("apply pat self-review fallback label: %w", err)
 	}
 	_ = p.tracker.RemoveLabel(ctx, repo, prNumber, remLbl)
-	return addLbl, nil
+	res.SelfReviewLabel = addLbl
+	return nil
 }
 
 func (p *ReviewPublisher) publishCheckOrStatus(

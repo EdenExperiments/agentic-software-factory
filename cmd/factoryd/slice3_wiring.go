@@ -149,11 +149,10 @@ func buildIngressEventSink(factorySvc *factory.Service, extraReviewSinks ...ingr
 		}
 		return factorySvc
 	}
-	sink := &fanOutEventSink{reviewSink: reviewSink}
-	if factorySvc != nil {
-		sink.factorySink, sink.factoryTracker = factorySvc, factorySvc
+	if factorySvc == nil {
+		return &fanOutEventSink{reviewSink: reviewSink}
 	}
-	return sink
+	return &fanOutEventSink{factorySink: factorySvc, factoryTracker: factorySvc, reviewSink: reviewSink}
 }
 
 func (f *fanOutEventSink) Emit(ctx context.Context, event ingress.DomainEvent) error {
@@ -161,26 +160,31 @@ func (f *fanOutEventSink) Emit(ctx context.Context, event ingress.DomainEvent) e
 	if f.factorySink != nil {
 		err1 = f.factorySink.Emit(ctx, event)
 	}
-	if f.reviewSink != nil && f.shouldForwardToReview(ctx, event) {
-		err2 = f.reviewSink.Emit(ctx, event)
+	if f.reviewSink != nil {
+		if forward, fwdErr := f.shouldForwardToReview(ctx, event); fwdErr != nil {
+			return errors.Join(err1, fwdErr)
+		} else if forward {
+			err2 = f.reviewSink.Emit(ctx, event)
+		}
 	}
 	return errors.Join(err1, err2)
 }
 
-func (f *fanOutEventSink) shouldForwardToReview(ctx context.Context, event ingress.DomainEvent) bool {
-	if event.Type == ingress.EventIssueCommentCreated || event.Type == ingress.EventIssueCommentEdited ||
-		event.Type == ingress.EventPullRequestReviewCommentAdded || event.Type == ingress.EventPullRequestReviewSubmitted {
-		return true
+func (f *fanOutEventSink) shouldForwardToReview(ctx context.Context, event ingress.DomainEvent) (bool, error) {
+	if event.Type == ingress.EventIssueCommentCreated || event.Type == ingress.EventIssueCommentEdited || event.Type == ingress.EventPullRequestReviewCommentAdded || event.Type == ingress.EventPullRequestReviewSubmitted {
+		return true, nil
 	}
 	if event.Type != ingress.EventPullRequestOpened && event.Type != ingress.EventPullRequestSynchronize && event.Type != ingress.EventPullRequestLabeled {
-		return false
+		return false, nil
 	}
 	if f.factoryTracker != nil && event.PRNumber > 0 {
-		if tracked, err := f.factoryTracker.IsTrackedPR(ctx, event.Repo, event.PRNumber); err == nil && tracked {
-			return false
+		tracked, err := f.factoryTracker.IsTrackedPR(ctx, event.Repo, event.PRNumber)
+		if err != nil {
+			return false, fmt.Errorf("check tracked PR %s#%d: %w", event.Repo.String(), event.PRNumber, err)
 		}
+		return !tracked, nil
 	}
-	return true
+	return true, nil
 }
 
 // buildPrePushReviewer constructs the factory/review pre-push Path B coordinator
@@ -233,6 +237,7 @@ type sweepsStackInput struct {
 	FactorySvc    *factory.Service
 	BlockerWaker  *factoryBlockerWaker
 	TokenProvider func(ctx context.Context) (string, error)
+	RepoToken     factory.RepoTokenProvider
 	CommitSigning config.CommitSigningConfig
 	Getenv        func(string) string
 }
@@ -264,6 +269,9 @@ func buildSweepsSuite(in sweepsStackInput) (*sweeps.Suite, error) {
 			return nil, fmt.Errorf("init commit signer: %w", err)
 		}
 		rebaseRunner := sweeps.NewLocalGitRebaseRunner(in.TokenProvider, cs)
+		if in.RepoToken != nil {
+			rebaseRunner = sweeps.NewRepoLocalGitRebaseRunner(in.RepoToken, in.TokenProvider, cs)
+		}
 		rebaser, rebErr := sweeps.NewAutoRebaser(sweeps.AutoRebaserConfig{
 			Tasks:  in.Backend,
 			Git:    rebaseRunner,
@@ -414,6 +422,7 @@ type factoryRiverWorkersInput struct {
 	GitForge      forge.GitForgePort
 	WorkTracker   forge.WorkTrackerPort
 	TokenProvider func(ctx context.Context) (string, error)
+	RepoToken     factory.RepoTokenProvider
 	BootID        string
 	Getenv        func(string) string
 	BlockerWaker  *factoryBlockerWaker
@@ -452,6 +461,7 @@ func prepareFactoryRiverWorkers(in factoryRiverWorkersInput) (*factoryRiverWorke
 		WorkTracker:   in.WorkTracker,
 		BlockerWaker:  in.BlockerWaker,
 		TokenProvider: in.TokenProvider,
+		RepoToken:     in.RepoToken,
 		CommitSigning: in.DaemonCfg.GitHub.CommitSigning,
 		Getenv:        in.Getenv,
 	})

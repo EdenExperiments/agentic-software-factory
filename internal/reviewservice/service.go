@@ -241,15 +241,11 @@ func (s *Service) SetEnqueuer(enqueuer PathAEnqueuer) {
 	}
 }
 
-func (s *Service) getEnqueuer() PathAEnqueuer {
-	s.enqueuerMu.RLock()
-	defer s.enqueuerMu.RUnlock()
-	return s.enqueuer
-}
-
 // EnqueuePathA submits a non-factory PR review request to review.river_*.
 func (s *Service) EnqueuePathA(ctx context.Context, req PathAReviewRequest) (int64, error) {
-	enq := s.getEnqueuer()
+	s.enqueuerMu.RLock()
+	enq := s.enqueuer
+	s.enqueuerMu.RUnlock()
 	if enq == nil {
 		return 0, errors.New("reviewservice: PathAEnqueuer is not configured")
 	}
@@ -270,8 +266,7 @@ func (s *Service) Emit(ctx context.Context, event ingress.DomainEvent) error {
 	if event.Type == ingress.EventPullRequestOpened || event.Type == ingress.EventPullRequestSynchronize || event.Type == ingress.EventPullRequestLabeled {
 		return s.handlePathAPREvent(ctx, event)
 	}
-	if event.Type == ingress.EventIssueCommentCreated || event.Type == ingress.EventIssueCommentEdited ||
-		event.Type == ingress.EventPullRequestReviewCommentAdded || event.Type == ingress.EventPullRequestReviewSubmitted {
+	if event.Type == ingress.EventIssueCommentCreated || event.Type == ingress.EventIssueCommentEdited || event.Type == ingress.EventPullRequestReviewCommentAdded || event.Type == ingress.EventPullRequestReviewSubmitted {
 		return s.handleReviewRatingEvent(ctx, event)
 	}
 	return nil
@@ -282,7 +277,10 @@ func (s *Service) handlePathAPREvent(ctx context.Context, event ingress.DomainEv
 	if !ok {
 		return nil
 	}
-	if s.getEnqueuer() != nil {
+	s.enqueuerMu.RLock()
+	hasEnq := s.enqueuer != nil
+	s.enqueuerMu.RUnlock()
+	if hasEnq {
 		_, err := s.EnqueuePathA(ctx, req)
 		return err
 	}
@@ -294,14 +292,12 @@ func (s *Service) handlePathAPREvent(ctx context.Context, event ingress.DomainEv
 	}
 	return nil
 }
-
 func (s *Service) buildPathARequestFromEvent(event ingress.DomainEvent) (PathAReviewRequest, bool) {
 	if event.PRNumber <= 0 || (event.PullRequest != nil && isFactoryAuthoredPR(*event.PullRequest, s.factoryBotLogins)) {
 		return PathAReviewRequest{}, false
 	}
 	if event.Type == ingress.EventPullRequestLabeled {
-		optIn := firstNonEmpty(s.defaultRepoConfig.Review.ExternalPRs.OptInLabel, DefaultOptInLabel)
-		if lbl := strings.TrimSpace(event.Label); lbl != "" && !strings.EqualFold(lbl, optIn) {
+		if lbl := strings.TrimSpace(event.Label); lbl != "" && !strings.EqualFold(lbl, firstNonEmpty(s.defaultRepoConfig.Review.ExternalPRs.OptInLabel, DefaultOptInLabel)) {
 			return PathAReviewRequest{}, false
 		}
 	}
@@ -313,16 +309,9 @@ func (s *Service) buildPathARequestFromEvent(event ingress.DomainEvent) (PathARe
 }
 
 func (s *Service) handleReviewRatingEvent(ctx context.Context, event ingress.DomainEvent) error {
-	if strings.Contains(event.CommentBody, ReviewMarker) || isFactoryAuthoredPR(forge.PullRequest{Author: event.Actor}, s.factoryBotLogins) || len(reviewengine.ParseReviewRatings(event.CommentBody)) == 0 {
-		return nil
-	}
-	prNum := event.PRNumber
-	if prNum <= 0 {
-		prNum = event.IssueNumber
-	}
-	rater := strings.TrimSpace(event.Actor.Login)
-	if prNum <= 0 || rater == "" {
-		return nil
+	prNum, rater, ok, err := s.checkRatingAccess(ctx, event)
+	if err != nil || !ok {
+		return err
 	}
 	headSHA, ok, err := s.resolveFeedbackHeadSHA(ctx, event, prNum)
 	if err != nil || !ok {
@@ -336,6 +325,29 @@ func (s *Service) handleReviewRatingEvent(ctx context.Context, event ingress.Dom
 		return err
 	}
 	return nil
+}
+
+func (s *Service) checkRatingAccess(ctx context.Context, event ingress.DomainEvent) (int64, string, bool, error) {
+	if strings.Contains(event.CommentBody, ReviewMarker) || isFactoryAuthoredPR(forge.PullRequest{Author: event.Actor}, s.factoryBotLogins) || len(reviewengine.ParseReviewRatings(event.CommentBody)) == 0 {
+		return 0, "", false, nil
+	}
+	prNum, rater := event.PRNumber, strings.TrimSpace(event.Actor.Login)
+	if prNum <= 0 {
+		prNum = event.IssueNumber
+	}
+	if prNum <= 0 || rater == "" {
+		return 0, "", false, nil
+	}
+	if s.forge != nil {
+		perm, err := s.forge.GetUserPermission(ctx, event.Repo, rater)
+		if err != nil {
+			return 0, "", false, fmt.Errorf("check permission for rating actor %q: %w", rater, err)
+		}
+		if !perm.HasWriteAccess() {
+			return 0, "", false, nil
+		}
+	}
+	return prNum, rater, true, nil
 }
 
 func (s *Service) resolveFeedbackHeadSHA(ctx context.Context, event ingress.DomainEvent, prNum int64) (string, bool, error) {
@@ -354,7 +366,7 @@ func (s *Service) resolveFeedbackHeadSHA(ctx context.Context, event ingress.Doma
 		if isHTTPStatus(err, 404) || strings.Contains(strings.ToLower(err.Error()), "not found") {
 			return "", false, nil
 		}
-		return "", false, fmt.Errorf("resolve PR #%d head_sha for review-rating: %w", prNum, err)
+		return "", false, fmt.Errorf("resolve PR #%d head_sha: %w", prNum, err)
 	}
 	sha = strings.TrimSpace(pr.HeadSHA)
 	return sha, sha != "", nil

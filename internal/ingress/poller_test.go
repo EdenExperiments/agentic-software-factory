@@ -536,11 +536,11 @@ func TestPoller_RunGoroutineCancellation(t *testing.T) {
 	}
 }
 
-type perRepoTracker struct{ blockedByRepo map[string]bool }
-
-func (t *perRepoTracker) IsTrackedPR(context.Context, forge.RepoID, int64) (bool, error) {
-	return false, nil
+type perRepoTracker struct {
+	ingress.TrackerStateReader
+	blockedByRepo map[string]bool
 }
+
 func (t *perRepoTracker) HasBlockedTasks(_ context.Context, r forge.RepoID) (bool, error) {
 	return t.blockedByRepo[r.String()], nil
 }
@@ -553,7 +553,7 @@ func TestPoller_PerRepoActiveAndIdleIntervals(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	fast, slow, def := forge.RepoID{Owner: "org-a", Name: "fast"}, forge.RepoID{Owner: "org-b", Name: "slow"}, forge.RepoID{Owner: "org-c", Name: "default"}
 	tracker, client := &perRepoTracker{blockedByRepo: map[string]bool{fast.String(): true}}, &fakePollerClient{}
-	poller, err := ingress.NewPoller(ingress.PollerConfig{
+	poller, _ := ingress.NewPoller(ingress.PollerConfig{
 		Repos: []forge.RepoID{fast, slow, def},
 		RepoIntervals: map[forge.RepoID]ingress.RepoPollIntervals{
 			fast: {Active: 5 * time.Second, Idle: 20 * time.Second}, slow: {Active: 18 * time.Second, Idle: 90 * time.Second},
@@ -561,9 +561,6 @@ func TestPoller_PerRepoActiveAndIdleIntervals(t *testing.T) {
 		ActivePollInterval: 10 * time.Second, IdlePollInterval: 45 * time.Second,
 		Client: client, Sink: ingress.NewMemoryEventSink(), Tracker: tracker, Clock: core.FixedClock{Time: now},
 	})
-	if err != nil {
-		t.Fatalf("NewPoller: %v", err)
-	}
 	assertDur := func(repo forge.RepoID, want time.Duration, wantErr bool) {
 		t.Helper()
 		if d, err := poller.PollRepoOnce(context.Background(), repo); (err != nil) != wantErr || d != want {

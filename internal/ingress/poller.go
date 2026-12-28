@@ -173,7 +173,7 @@ func (p *Poller) runRepoLoop(ctx context.Context, repo forge.RepoID) {
 			p.onPollError(repo, err)
 		}
 		if nextInterval <= 0 {
-			nextInterval = p.idleIntervalFor(repo)
+			nextInterval = p.intervalFor(repo, false)
 		}
 		wait := p.jitterFn(nextInterval)
 		if wait <= 0 {
@@ -225,22 +225,23 @@ func (p *Poller) PollRepoOnce(ctx context.Context, repo forge.RepoID) (time.Dura
 	return p.computeNextInterval(ctx, repo, activeCount, maxHintSeconds), nil
 }
 
-func (p *Poller) activeIntervalFor(repo forge.RepoID) time.Duration {
-	if iv, ok := p.repoIntervals[strings.ToLower(strings.TrimSpace(repo.String()))]; ok && iv.Active > 0 {
-		return iv.Active
+func (p *Poller) intervalFor(repo forge.RepoID, active bool) time.Duration {
+	if iv, ok := p.repoIntervals[strings.ToLower(strings.TrimSpace(repo.String()))]; ok {
+		if active && iv.Active > 0 {
+			return iv.Active
+		}
+		if !active && iv.Idle > 0 {
+			return iv.Idle
+		}
 	}
-	return p.activePollInterval
-}
-
-func (p *Poller) idleIntervalFor(repo forge.RepoID) time.Duration {
-	if iv, ok := p.repoIntervals[strings.ToLower(strings.TrimSpace(repo.String()))]; ok && iv.Idle > 0 {
-		return iv.Idle
+	if active {
+		return p.activePollInterval
 	}
 	return p.idlePollInterval
 }
 
 func (p *Poller) errorInterval(repo forge.RepoID, err error) time.Duration {
-	base := p.idleIntervalFor(repo)
+	base := p.intervalFor(repo, false)
 	var raErr RetryAfterError
 	if errors.As(err, &raErr) {
 		if d := raErr.RetryAfter(); d > base {
@@ -251,9 +252,9 @@ func (p *Poller) errorInterval(repo forge.RepoID, err error) time.Duration {
 }
 
 func (p *Poller) computeNextInterval(ctx context.Context, repo forge.RepoID, activeCount int, hintSeconds int) time.Duration {
-	interval := p.idleIntervalFor(repo)
+	interval := p.intervalFor(repo, false)
 	if activeCount > 0 || p.hasBlockedTasks(ctx, repo) {
-		interval = p.activeIntervalFor(repo)
+		interval = p.intervalFor(repo, true)
 	}
 	if hintSeconds > 0 {
 		hint := time.Duration(hintSeconds) * time.Second

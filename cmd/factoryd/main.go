@@ -611,6 +611,13 @@ func initLiveFactoryStack(
 	if err != nil {
 		return nil, err
 	}
+	var repoTokenFn factory.RepoTokenProvider
+	if rtp, ok := ghAuth.(github.RepoTokenProvider); ok {
+		repoTokenFn = func(ctx context.Context, repo forge.RepoID) (string, error) {
+			tok, _, err := rtp.TokenForRepo(ctx, repo)
+			return tok, err
+		}
+	}
 	blockerWaker := &factoryBlockerWaker{}
 	var backendHolder atomic.Pointer[factory.PostgresBackend]
 	// Register retention GC, sweeps, and the late-bound factory_episode worker
@@ -625,6 +632,7 @@ func initLiveFactoryStack(
 		GitForge:      ghClient,
 		WorkTracker:   ghClient,
 		TokenProvider: ghAuth.Token,
+		RepoToken:     repoTokenFn,
 		BootID:        bootID,
 		Getenv:        getenv,
 		BlockerWaker:  blockerWaker,
@@ -653,14 +661,6 @@ func initLiveFactoryStack(
 		return nil, fmt.Errorf("init postgres backend: %w", err)
 	}
 	backendHolder.Store(backend)
-
-	var repoTokenFn factory.RepoTokenProvider
-	if rtp, ok := ghAuth.(github.RepoTokenProvider); ok {
-		repoTokenFn = func(ctx context.Context, repo forge.RepoID) (string, error) {
-			tok, _, err := rtp.TokenForRepo(ctx, repo)
-			return tok, err
-		}
-	}
 
 	svc, err := factory.NewService(factory.ServiceConfig{
 		DaemonConfig:      cfg,

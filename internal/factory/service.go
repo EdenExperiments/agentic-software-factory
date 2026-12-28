@@ -217,11 +217,11 @@ func (s *Service) resolveGitToken(ctx context.Context, repo forge.RepoID) (strin
 		tok, err := s.repoGitAuthFn(ctx, repo)
 		return tok, true, err
 	}
-	if s.gitAuthFn != nil {
-		tok, err := s.gitAuthFn(ctx)
-		return tok, true, err
+	if s.gitAuthFn == nil {
+		return "", false, nil
 	}
-	return "", false, nil
+	tok, err := s.gitAuthFn(ctx)
+	return tok, true, err
 }
 
 func resolveServiceDefaultRepoConfig(cfg config.RepoConfig) config.RepoConfig {

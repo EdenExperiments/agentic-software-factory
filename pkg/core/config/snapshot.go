@@ -22,7 +22,6 @@ func DefaultConcurrencyLanes() map[Lane]int {
 		LaneIntake: 1, LaneRevise: 1, LaneCIFix: 1, LaneRebase: 1,
 	}
 }
-
 func applyDefaultConcurrencyLanes(c *ConcurrencyConfig) {
 	defaults := DefaultConcurrencyLanes()
 	if c.Lanes == nil {
@@ -49,7 +48,7 @@ func MarshalRepoConfigSnapshot(cfg RepoConfig) ([]byte, error) {
 	}
 	canonicalCfg, err := json.Marshal(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("marshal repo config for snapshot: %w", err)
+		return nil, err
 	}
 	sum := sha256.Sum256(canonicalCfg)
 	return json.Marshal(RepoConfigSnapshot{Version: RepoConfigSnapshotVersion, Digest: hex.EncodeToString(sum[:]), Config: cfg})
@@ -79,7 +78,7 @@ func UnmarshalRepoConfigSnapshot(raw []byte) (RepoConfig, error) {
 	}
 	canonicalCfg, err := json.Marshal(env.Config)
 	if err != nil {
-		return RepoConfig{}, fmt.Errorf("re-marshal repo config snapshot: %w", err)
+		return RepoConfig{}, err
 	}
 	sum := sha256.Sum256(canonicalCfg)
 	if !hmac.Equal(gotHash, sum[:]) {
