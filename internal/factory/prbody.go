@@ -43,6 +43,7 @@ type PRBodyInput struct {
 	HeadSHA              string
 	Contract             *workflow.TaskContract
 	Gate                 gate.GateReport
+	Evidence             *EvidenceReceiptMeta
 	Usage                core.LLMUsage
 	Model                string
 	ModelTier            string
@@ -166,7 +167,7 @@ func BuildPRBody(in PRBodyInput) string {
 	writePRHeader(&b, in)
 	writeACMatrixSection(&b, in)
 	writeRiskBadgeSection(&b, risk)
-	writeTier0ReceiptSection(&b, in.Gate)
+	writeTier0ReceiptSection(&b, in.Gate, in.Evidence)
 	writeCostReceiptSection(&b, in)
 
 	return redactPRBody(strings.TrimSpace(b.String()), in.SecretLiterals)
@@ -321,7 +322,7 @@ func writeRiskBadgeSection(b *strings.Builder, risk RiskAssessment) {
 	b.WriteByte('\n')
 }
 
-func writeTier0ReceiptSection(b *strings.Builder, g gate.GateReport) {
+func writeTier0ReceiptSection(b *strings.Builder, g gate.GateReport, ev *EvidenceReceiptMeta) {
 	b.WriteString("## 3. Tamper-Proof Tier-0 / Tier-0.5 Receipt\n\n")
 	verdict := strings.ToUpper(fallbackVal(string(g.Verdict), "unknown"))
 	fmt.Fprintf(b, "- **Verdict:** `%s` | **Diff:** %d file(s), +%d / -%d lines\n",
@@ -331,8 +332,23 @@ func writeTier0ReceiptSection(b *strings.Builder, g gate.GateReport) {
 	writeRedToGreenReceipt(b, g.RedToGreen)
 	writeMutationReceipt(b, g.Mutation)
 	writeSASTReceipt(b, g.SAST)
+	writeEvidenceReceiptLine(b, ev)
 	writeScopeAndTestCallouts(b, g)
 	b.WriteByte('\n')
+}
+
+func writeEvidenceReceiptLine(b *strings.Builder, ev *EvidenceReceiptMeta) {
+	if ev == nil {
+		return
+	}
+	name := fallbackVal(ev.ArtifactName, "evidence-receipt.dsse.json")
+	if ev.UnsignedLocal {
+		fmt.Fprintf(b, "- **Evidence Receipt:** `%s` (`unsigned_local` dev mode, sha256=`%s`, rejected by strict `reviewctl verify`)\n",
+			sanitizeTableCell(name), sanitizeTableCell(ev.Digest))
+		return
+	}
+	fmt.Fprintf(b, "- **Signed Evidence Receipt:** `%s` (kid=`%s`, sha256=`%s`, verify via `reviewctl verify`)\n",
+		sanitizeTableCell(name), sanitizeTableCell(ev.KeyID), sanitizeTableCell(ev.Digest))
 }
 
 func writeGateStepsSummary(b *strings.Builder, g gate.GateReport) {

@@ -215,6 +215,10 @@ func (s *Service) publishConvergedEpisode(ctx context.Context, st *episodeState,
 	if runID == "" {
 		runID = stringValue(st.task.ActiveRunID)
 	}
+	evidenceMeta, err := s.emitEvidenceReceipt(ctx, st, payload, runID, pushedSHA)
+	if err != nil {
+		return s.handleEpisodeClassifiedError(ctx, st, err)
+	}
 	sameFamily := false
 	if st.lastVerdict != nil {
 		sameFamily = st.lastVerdict.SameFamily
@@ -231,6 +235,7 @@ func (s *Service) publishConvergedEpisode(ctx context.Context, st *episodeState,
 		HeadSHA:        pushedSHA,
 		Contract:       st.contract,
 		Gate:           payload.GateReport,
+		Evidence:       evidenceMeta,
 		Usage:          st.totalUsage,
 		Model:          st.modelRef,
 		ModelTier:      string(st.modelTier),
@@ -274,6 +279,10 @@ func (s *Service) publishDraftNeedsAttentionEpisode(
 	if runID == "" {
 		runID = stringValue(st.task.ActiveRunID)
 	}
+	evidenceMeta, err := s.emitEvidenceReceipt(ctx, st, payload, runID, pushedSHA)
+	if err != nil {
+		return s.handleEpisodeClassifiedError(ctx, st, err)
+	}
 	prBody := BuildPRBody(PRBodyInput{
 		TaskID:               st.task.TaskID,
 		RunID:                runID,
@@ -286,6 +295,7 @@ func (s *Service) publishDraftNeedsAttentionEpisode(
 		HeadSHA:              pushedSHA,
 		Contract:             st.contract,
 		Gate:                 payload.GateReport,
+		Evidence:             evidenceMeta,
 		Usage:                st.totalUsage,
 		Model:                st.modelRef,
 		ModelTier:            string(st.modelTier),

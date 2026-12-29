@@ -3,6 +3,7 @@ package factory
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -91,6 +92,10 @@ type ServiceConfig struct {
 	Logger            *slog.Logger
 	Clock             core.Clock
 	IDGen             core.IDGen
+
+	EvidenceSigningKey     ed25519.PrivateKey
+	EvidenceSigningKeyPath string
+	RequireSignedEvidence  bool
 }
 
 // Service orchestrates Task intake, 10-step dispatch gating, durable River episodes,
@@ -126,6 +131,8 @@ type Service struct {
 	goCacheToolchain string
 	notifier         *WebhookNotifier
 	commandAuditor   SlashCommandAuditor
+	evidenceKey      ed25519.PrivateKey
+	evidenceKID      string
 	logger           *slog.Logger
 	clock            core.Clock
 	idGen            core.IDGen
@@ -157,6 +164,10 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, err
 	}
 	notifier, err := resolveServiceNotifier(cfg, clk)
+	if err != nil {
+		return nil, err
+	}
+	evidenceKey, evidenceKID, err := resolveEvidenceSigner(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -200,6 +211,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		goCacheToolchain: strings.TrimSpace(cfg.GoCacheToolchain),
 		notifier:         notifier,
 		commandAuditor:   cfg.CommandAuditor,
+		evidenceKey:      evidenceKey,
+		evidenceKID:      evidenceKID,
 		logger:           cfg.Logger,
 		clock:            clk,
 		idGen:            idGen,
