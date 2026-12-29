@@ -15,11 +15,76 @@ import (
 	"github.com/riverqueue/river/rivertype"
 
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
 
 // TxJobInserter abstracts transactional River job insertion for atomic claim-and-enqueue operations.
 type TxJobInserter interface {
 	InsertTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error)
+}
+
+// RedactingWorkerMiddleware scrubs secrets from all errors returned by River workers
+// before River logs them or persists them into river_job.errors, while preserving
+// River control errors (JobCancel, JobSnooze) and *workflow.WorkflowError classification.
+type RedactingWorkerMiddleware struct {
+	river.MiddlewareDefaults
+	classifier *secretclassifier.Classifier
+}
+
+// NewRedactingWorkerMiddleware creates a River WorkerMiddleware backed by c
+// (defaulting to secretclassifier.New() when c is nil).
+func NewRedactingWorkerMiddleware(c *secretclassifier.Classifier) *RedactingWorkerMiddleware {
+	if c == nil {
+		c = secretclassifier.New()
+	}
+	return &RedactingWorkerMiddleware{classifier: c}
+}
+
+// Work implements rivertype.WorkerMiddleware.
+func (m *RedactingWorkerMiddleware) Work(ctx context.Context, _ *rivertype.JobRow, doInner func(context.Context) error) error {
+	var c *secretclassifier.Classifier
+	if m != nil {
+		c = m.classifier
+	}
+	return SanitizeRiverError(doInner(ctx), c)
+}
+
+// SanitizeRiverError scrubs detected secrets from err while preserving River
+// control errors (JobSnooze, JobCancel) and *workflow.WorkflowError Class/Code.
+func SanitizeRiverError(err error, c *secretclassifier.Classifier) error {
+	if err == nil {
+		return nil
+	}
+	if c == nil {
+		c = secretclassifier.New()
+	}
+	var snoozeErr *rivertype.JobSnoozeError
+	if errors.As(err, &snoozeErr) {
+		return err
+	}
+	var cancelErr *rivertype.JobCancelError
+	if errors.As(err, &cancelErr) {
+		inner := cancelErr.Unwrap()
+		if inner == nil {
+			inner = errors.New(cancelErr.Error())
+		}
+		return river.JobCancel(SanitizeRiverError(inner, c))
+	}
+	var wfErr *workflow.WorkflowError
+	if errors.As(err, &wfErr) {
+		var cause error
+		if wfErr.Cause != nil {
+			cause = errors.New(c.Redact(wfErr.Cause.Error()))
+		}
+		msg := c.Redact(wfErr.Message)
+		if err.Error() != wfErr.Error() {
+			msg = c.Redact(err.Error())
+			cause = nil
+		}
+		return workflow.NewWorkflowError(wfErr.Class, wfErr.Code, msg, cause)
+	}
+	return errors.New(c.Redact(err.Error()))
 }
 
 // RiverHostConfig configures a RiverHost backed by a role-scoped pgxpool.Pool.
@@ -53,6 +118,8 @@ type RiverHostConfig struct {
 	DiscardedJobRetentionPeriod time.Duration
 	// Logger configures River's structured logger.
 	Logger *slog.Logger
+	// Classifier configures secret redaction on River worker and client errors (defaults to secretclassifier.New()).
+	Classifier *secretclassifier.Classifier
 	// TestOnly disables production jitter/stagger for fast deterministic tests.
 	TestOnly bool
 	// InsertOnly creates an insert-only client even if Workers is non-nil.
@@ -65,6 +132,7 @@ type RiverHost struct {
 	client  *river.Client[pgx.Tx]
 	schema  string
 	canWork bool
+	cls     *secretclassifier.Classifier
 }
 
 // NewRiverHost initializes a *RiverHost over pool using riverpgxv5.New(pool).
@@ -86,6 +154,11 @@ func NewRiverHost(pool *pgxpool.Pool, cfg RiverHostConfig) (*RiverHost, error) {
 		return nil, errors.New("periodic jobs require Workers configured and InsertOnly disabled")
 	}
 
+	classifier := cfg.Classifier
+	if classifier == nil {
+		classifier = secretclassifier.New()
+	}
+
 	// Default River's built-in JobCleaner horizons to -1 (disabled) so
 	// archive.RetentionGC (PostgresRiverJobPruner) remains the single owner of
 	// retention.river_jobs_ttl (720h) rather than River's 24h/7d defaults.
@@ -101,6 +174,7 @@ func NewRiverHost(pool *pgxpool.Pool, cfg RiverHostConfig) (*RiverHost, error) {
 		DiscardedJobRetentionPeriod: defaultJobRetentionPeriod(cfg.DiscardedJobRetentionPeriod),
 		TestOnly:                    cfg.TestOnly,
 		Workers:                     cfg.Workers,
+		Middleware:                  []rivertype.Middleware{NewRedactingWorkerMiddleware(classifier)},
 	}
 	if canWork {
 		riverCfg.Queues = AllQueueConfigs(cfg.Concurrency)
@@ -109,12 +183,13 @@ func NewRiverHost(pool *pgxpool.Pool, cfg RiverHostConfig) (*RiverHost, error) {
 
 	client, err := river.NewClient(riverpgxv5.New(pool), riverCfg)
 	if err != nil {
-		return nil, fmt.Errorf("create river client (schema=%s): %w", schema, err)
+		return nil, fmt.Errorf("create river client (schema=%s): %w", schema, SanitizeRiverError(err, classifier))
 	}
 	return &RiverHost{
 		client:  client,
 		schema:  schema,
 		canWork: canWork,
+		cls:     classifier,
 	}, nil
 }
 
@@ -134,7 +209,7 @@ func (h *RiverHost) Start(ctx context.Context) error {
 		return errors.New("cannot start insert-only RiverHost without Workers")
 	}
 	if err := h.client.Start(ctx); err != nil {
-		return fmt.Errorf("start river host: %w", err)
+		return fmt.Errorf("start river host: %w", SanitizeRiverError(err, h.cls))
 	}
 	return nil
 }
@@ -143,7 +218,7 @@ func (h *RiverHost) Start(ctx context.Context) error {
 // in-flight episodes to finish (used by POST /api/ops/drain).
 func (h *RiverHost) StopAndDrain(ctx context.Context) error {
 	if err := h.client.Stop(ctx); err != nil {
-		return fmt.Errorf("drain river host: %w", err)
+		return fmt.Errorf("drain river host: %w", SanitizeRiverError(err, h.cls))
 	}
 	return nil
 }
@@ -152,7 +227,7 @@ func (h *RiverHost) StopAndDrain(ctx context.Context) error {
 // waiting for workers to exit.
 func (h *RiverHost) StopAndCancel(ctx context.Context) error {
 	if err := h.client.StopAndCancel(ctx); err != nil {
-		return fmt.Errorf("stop and cancel river host: %w", err)
+		return fmt.Errorf("stop and cancel river host: %w", SanitizeRiverError(err, h.cls))
 	}
 	return nil
 }
@@ -172,7 +247,7 @@ func (h *RiverHost) InsertTx(ctx context.Context, tx pgx.Tx, args river.JobArgs,
 	}
 	res, err := h.client.InsertTx(ctx, tx, args, opts)
 	if err != nil {
-		return nil, fmt.Errorf("insert river job %q in tx: %w", args.Kind(), err)
+		return nil, fmt.Errorf("insert river job %q in tx: %w", args.Kind(), SanitizeRiverError(err, h.cls))
 	}
 	return res, nil
 }
@@ -198,7 +273,7 @@ func (h *RiverHost) Insert(ctx context.Context, args river.JobArgs, opts *river.
 	}
 	res, err := h.client.Insert(ctx, args, opts)
 	if err != nil {
-		return nil, fmt.Errorf("insert river job %q: %w", args.Kind(), err)
+		return nil, fmt.Errorf("insert river job %q: %w", args.Kind(), SanitizeRiverError(err, h.cls))
 	}
 	return res, nil
 }
@@ -213,7 +288,7 @@ func (h *RiverHost) RegisterPeriodicJob(job *river.PeriodicJob) (rivertype.Perio
 	}
 	handle, err := h.client.PeriodicJobs().AddSafely(job)
 	if err != nil {
-		return 0, fmt.Errorf("register periodic job: %w", err)
+		return 0, fmt.Errorf("register periodic job: %w", SanitizeRiverError(err, h.cls))
 	}
 	return handle, nil
 }

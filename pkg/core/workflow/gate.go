@@ -50,6 +50,10 @@ type GateIssue struct {
 	Title  string
 	Body   string
 	Labels []string
+
+	AuthorLogin      string
+	AuthorPermission ActorPermission
+	AuthorUntrusted  bool
 }
 
 // GateBlocker describes a native GitHub `blocked by` dependency's current state.
@@ -103,6 +107,9 @@ type DispatchGateInput struct {
 	Blockers             []GateBlocker
 	ActiveClaims         []ActiveClaim
 	LabelActors          []LabelActorEvent
+	TaintSources         []TaintSource
+	PrivilegedActions    []PrivilegedAction
+	PrivilegedApprovals  []PrivilegedApproval
 	ExpectedSnapshotHash string
 	TOCTOUHook           TOCTOUHook
 	Intake               IntakeProvenance
@@ -117,6 +124,7 @@ type DispatchGateResult struct {
 	Contract      *TaskContract
 	SnapshotHash  string
 	RepoConfig    config.RepoConfig
+	Taint         TaintContext
 }
 
 // EvaluateDispatchGate runs the ordered 10-step fail-closed dispatch gate from
@@ -164,7 +172,8 @@ func EvaluateDispatchGate(ctx context.Context, in DispatchGateInput) (DispatchGa
 	}
 	res.RepoConfig = parsedCfg
 
-	snapHash, err := step9TrustedActorsAndTOCTOU(ctx, in)
+	snapHash, taintCtx, err := step9TrustedActorsAndTOCTOU(ctx, in, res.RepoConfig)
+	res.Taint = taintCtx
 	if err != nil {
 		res.FailedStep = 9
 		return res, err
@@ -402,22 +411,28 @@ func matchesAnyPrefix(val string, prefixes []string) bool {
 	return false
 }
 
-func step9TrustedActorsAndTOCTOU(ctx context.Context, in DispatchGateInput) (string, error) {
+func step9TrustedActorsAndTOCTOU(ctx context.Context, in DispatchGateInput, cfg config.RepoConfig) (string, TaintContext, error) {
+	taintCtx := collectDispatchTaintContext(in)
 	if err := verifyTrustedLabelActors(in.Issue.Labels, in.LabelActors); err != nil {
-		return "", err
+		return "", taintCtx, err
+	}
+	actions := collectDispatchPrivilegedActions(in, cfg)
+	approvals := collectDispatchPrivilegedApprovals(in)
+	if err := CheckTaintedPrivilegedActions(taintCtx, actions, approvals); err != nil {
+		return "", taintCtx, err
 	}
 	snapHash := SnapshotHash(in.Issue.Title, in.Issue.Body)
 	if in.ExpectedSnapshotHash != "" {
 		if subtle.ConstantTimeCompare([]byte(snapHash), []byte(in.ExpectedSnapshotHash)) != 1 {
-			return "", NewWorkflowError(ErrorClassTerminalPolicy, "gate_toctou_snapshot_mismatch", "issue title/body modified since snapshot lock", nil)
+			return "", taintCtx, NewWorkflowError(ErrorClassTerminalPolicy, "gate_toctou_snapshot_mismatch", "issue title/body modified since snapshot lock", nil)
 		}
 	}
 	if in.TOCTOUHook != nil {
 		if err := in.TOCTOUHook(ctx, in, snapHash); err != nil {
-			return "", NewWorkflowError(ErrorClassTerminalPolicy, "gate_toctou_hook_failed", "TOCTOU verification hook failed", err)
+			return "", taintCtx, NewWorkflowError(ErrorClassTerminalPolicy, "gate_toctou_hook_failed", "TOCTOU verification hook failed", err)
 		}
 	}
-	return snapHash, nil
+	return snapHash, taintCtx, nil
 }
 
 func verifyTrustedLabelActors(issueLabels []string, actors []LabelActorEvent) error {

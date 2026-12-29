@@ -135,10 +135,11 @@ type episodeArtifactPayload struct {
 }
 
 type watchdogSnapshot struct {
-	Triggered bool                        `json:"triggered"`
-	Reason    agentruntime.WatchdogReason `json:"reason,omitempty"`
-	Action    agentruntime.WatchdogAction `json:"action,omitempty"`
-	Summary   string                      `json:"summary,omitempty"`
+	Triggered    bool                        `json:"triggered"`
+	Reason       agentruntime.WatchdogReason `json:"reason,omitempty"`
+	Action       agentruntime.WatchdogAction `json:"action,omitempty"`
+	ThreatRuleID string                      `json:"threat_rule_id,omitempty"`
+	Summary      string                      `json:"summary,omitempty"`
 }
 
 type episodeCompletionMeta struct {
@@ -701,6 +702,13 @@ func (s *Service) processAttemptArtifacts(
 }
 
 func (s *Service) handleWatchdogDecision(ctx context.Context, st *episodeState, wd *watchdogSnapshot) (bool, error) {
+	if wd.Action == agentruntime.WatchdogActionTerminatePolicy {
+		code := "behavioral_threat_detected"
+		if id := strings.TrimSpace(wd.ThreatRuleID); id != "" {
+			code = "behavioral_threat_" + strings.ToLower(strings.ReplaceAll(id, "-", "_"))
+		}
+		return true, s.handleTerminalEpisodeError(ctx, st, workflow.NewWorkflowError(workflow.ErrorClassTerminalPolicy, code, wd.Summary, nil))
+	}
 	if wd.Action == agentruntime.WatchdogActionEscalateModel && !st.escalated {
 		st.escalated = true
 		st.modelTier = agentspecs.ModelTierFrontier
@@ -1650,8 +1658,8 @@ func (d *episodeDriver) streamAndWatchRun(ctx context.Context, runID string, wat
 			if !ok {
 				return nil
 			}
-			writeStreamEventLine(sw, ev)
 			watchdog.Observe(ctx, ev)
+			writeStreamEventLine(sw, agentruntime.SanitizeStreamEvent(ev))
 		}
 	}
 }
@@ -1684,12 +1692,16 @@ func (d *episodeDriver) collectRunUsage(ctx context.Context, runID string) core.
 func buildCompletionMeta(status agentruntime.RunStatus, usage core.LLMUsage, dec agentruntime.WatchdogDecision) episodeCompletionMeta {
 	meta := episodeCompletionMeta{Usage: usage}
 	if dec.Triggered {
-		meta.Watchdog = &watchdogSnapshot{
+		snap := &watchdogSnapshot{
 			Triggered: true,
 			Reason:    dec.Reason,
 			Action:    dec.Action,
 			Summary:   dec.Summary,
 		}
+		if dec.Threat != nil {
+			snap.ThreatRuleID = dec.Threat.RuleID
+		}
+		meta.Watchdog = snap
 		return meta
 	}
 	switch status.State {
@@ -1874,6 +1886,7 @@ func (d *episodeDriver) runGateAndPersist(
 		goCacheSeedDir = d.svc.goCacheSeedDir
 	}
 
+	taintCtx, approvals := d.resolveGateTaintAndApprovals(ctx)
 	report, err := d.svc.gatePipeline.Run(ctx, gate.GateRequest{
 		RunID:              req.RunID,
 		RepoFullName:       d.st.repo.String(),
@@ -1886,6 +1899,8 @@ func (d *episodeDriver) runGateAndPersist(
 		RiskTier:           d.st.riskTier,
 		IsDependabotIntake: hasLabelFold(d.st.issue.Labels, workflow.LabelDependabot),
 		HasAllowGateChange: hasLabelFold(d.st.issue.Labels, workflow.LabelAllowGateChange),
+		Taint:              taintCtx,
+		TaintApprovals:     approvals,
 		OwningPaths:        d.st.contract.OwningPaths,
 		ActiveClaims:       activeClaims,
 		Config:             d.st.repoCfg,
@@ -1905,6 +1920,43 @@ func (d *episodeDriver) runGateAndPersist(
 	d.svc.metrics.RecordTier0Outcome(d.attempt, report.Passed)
 	d.persistGateArtifact(ctx, req.RunID, report)
 	return report, nil
+}
+
+func (d *episodeDriver) resolveGateTaintAndApprovals(ctx context.Context) (workflow.TaintContext, []workflow.PrivilegedApproval) {
+	var sources []workflow.TaintSource
+	author := strings.TrimSpace(d.st.issue.Author.Login)
+	if author != "" && !d.svc.isTrustedApp(author) {
+		perm, err := d.svc.gitForge.GetUserPermission(ctx, d.st.repo, author)
+		if err != nil || !workflow.ActorPermission(perm).HasWriteAccess() {
+			sources = append(sources, workflow.TaintSource{
+				Kind:             workflow.TaintOutsideText,
+				Origin:           "issue_body",
+				AuthorLogin:      author,
+				AuthorPermission: workflow.ActorPermission(perm),
+				Untrusted:        true,
+			})
+		}
+	}
+	taintCtx := workflow.NewTaintContext(sources...)
+	if !taintCtx.HasOutsideText() || !hasLabelFold(d.st.issue.Labels, workflow.LabelAllowGateChange) {
+		return taintCtx, nil
+	}
+	actors, err := d.svc.resolveLabelActors(ctx, d.st.repo, d.st.issue.Number)
+	if err != nil {
+		return taintCtx, nil
+	}
+	var approvals []workflow.PrivilegedApproval
+	for _, ev := range actors {
+		if strings.EqualFold(strings.TrimSpace(ev.Label), workflow.LabelAllowGateChange) {
+			approvals = append(approvals, workflow.PrivilegedApproval{
+				Action:       workflow.PrivilegedActionAllowGateChange,
+				ActorLogin:   ev.ActorLogin,
+				Permission:   ev.Permission,
+				IsFactoryApp: ev.IsFactoryApp,
+			})
+		}
+	}
+	return taintCtx, approvals
 }
 
 func (d *episodeDriver) persistGateArtifact(ctx context.Context, runID string, report gate.GateReport) {

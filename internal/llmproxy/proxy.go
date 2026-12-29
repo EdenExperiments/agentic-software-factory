@@ -152,6 +152,7 @@ type DualBridgeProxy struct {
 	allowedEndpoints    []string
 	providers           map[metering.Provider]parsedUpstream
 	registry            *RunTokenRegistry
+	classifier          *secretclassifier.Classifier
 	pricing             *metering.PricingTable
 	budget              core.BudgetPort
 	deferSettlement     bool
@@ -201,16 +202,21 @@ func NewDualBridgeProxy(cfg DualBridgeProxyConfig) (*DualBridgeProxy, error) {
 	}
 	reg := cfg.Registry
 	if reg == nil {
-		reg = NewRunTokenRegistry(RegistryConfig{Clock: clk})
+		reg = NewRunTokenRegistry(RegistryConfig{
+			Clock:      clk,
+			Classifier: secretclassifier.New(),
+		})
 	}
-	if reg.classifier != nil {
-		for _, up := range upstreams {
-			if len(up.cred) > 0 {
-				reg.classifier.RegisterLiteral("llmproxy_provider_key_"+string(up.providerName), up.cred)
-			}
-			if tok := up.tokenSource.Token(); len(tok) > 0 {
-				reg.classifier.RegisterLiteral("llmproxy_oauth_"+string(up.providerName), tok)
-			}
+	classifier := reg.classifier
+	if classifier == nil {
+		classifier = secretclassifier.New()
+	}
+	for _, up := range upstreams {
+		if len(up.cred) > 0 {
+			classifier.RegisterLiteral("llmproxy_provider_key_"+string(up.providerName), up.cred)
+		}
+		if tok := up.tokenSource.Token(); len(tok) > 0 {
+			classifier.RegisterLiteral("llmproxy_oauth_"+string(up.providerName), tok)
 		}
 	}
 
@@ -220,6 +226,7 @@ func NewDualBridgeProxy(cfg DualBridgeProxyConfig) (*DualBridgeProxy, error) {
 		allowedEndpoints:    append([]string(nil), cfg.AllowedEndpoints...),
 		providers:           upstreams,
 		registry:            reg,
+		classifier:          classifier,
 		pricing:             cfg.Pricing,
 		budget:              cfg.Budget,
 		deferSettlement:     cfg.DeferSettlement,
@@ -312,8 +319,8 @@ func resolveUpstreamAuth(name string, mode config.ProviderAuthMode, up ProviderU
 // RotateProviderToken atomically swaps the active OAuth/subscription bearer token
 // for an oauth_rotating provider without data races or proxy restart.
 func (p *DualBridgeProxy) RotateProviderToken(provider metering.Provider, newToken string) error {
-	var cls *secretclassifier.Classifier
-	if p.registry != nil {
+	cls := p.classifier
+	if cls == nil && p.registry != nil {
 		cls = p.registry.classifier
 	}
 	return rotateProviderInMap(p.providers, provider, newToken, cls)
@@ -567,7 +574,7 @@ func appendUniqueCred(dst []string, cand string) []string {
 func (p *DualBridgeProxy) validateRouteAndMethod(w http.ResponseWriter, r *http.Request, run RunMetadata) (NormalizedRoute, bool) {
 	route, err := ValidateRequestPath(r, p.allowedEndpoints)
 	if err != nil {
-		writeJSONError(w, http.StatusForbidden, "permission_error", "endpoint_not_allowed", err.Error())
+		writeJSONError(w, http.StatusForbidden, "permission_error", "endpoint_not_allowed", p.redact(err.Error()))
 		return NormalizedRoute{}, false
 	}
 	if r.Method != http.MethodPost {
@@ -611,23 +618,23 @@ func (p *DualBridgeProxy) readAndValidateBody(
 	reqModel, _, err := ExtractRequestModel(route, rawBody)
 	if err != nil {
 		if errors.Is(err, ErrModelNotAllowed) {
-			writeJSONError(w, http.StatusForbidden, "permission_error", "model_not_allowed", err.Error())
+			writeJSONError(w, http.StatusForbidden, "permission_error", "model_not_allowed", p.redact(err.Error()))
 			return nil, "", "", false
 		}
-		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", p.redact(err.Error()))
 		return nil, "", "", false
 	}
 
 	canonicalModel, err := ValidateModelForProvider(run.Provider, p.providers[run.Provider].protocol, run.Models, reqModel)
 	if err != nil {
-		writeJSONError(w, http.StatusForbidden, "permission_error", "model_not_allowed", err.Error())
+		writeJSONError(w, http.StatusForbidden, "permission_error", "model_not_allowed", p.redact(err.Error()))
 		return nil, "", "", false
 	}
 
 	if route.Provider == metering.ProviderOpenAI {
 		updatedBody, modified, err := metering.InjectOpenAIStreamUsage(route.CleanPath, rawBody)
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", p.redact(err.Error()))
 			return nil, "", "", false
 		}
 		if modified {
@@ -814,7 +821,7 @@ func (p *DualBridgeProxy) buildReverseProxy(
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			rewriteUpstreamRequest(pr, route, upstream, body)
 		},
-		ModifyResponse: modifyUpstreamResponse,
+		ModifyResponse: p.modifyUpstreamResponse,
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
 			if teeW.wroteHeader {
 				return
@@ -832,12 +839,12 @@ func (p *DualBridgeProxy) buildReverseProxy(
 				writeJSONError(rw, statusClientClosedRequest, "api_error", "run_cancelled", "upstream request cancelled")
 				return
 			}
-			writeJSONError(rw, http.StatusBadGateway, "api_error", "upstream_error", err.Error())
+			writeJSONError(rw, http.StatusBadGateway, "api_error", "upstream_error", p.redact(err.Error()))
 		},
 	}
 }
 
-func modifyUpstreamResponse(res *http.Response) error {
+func (p *DualBridgeProxy) modifyUpstreamResponse(res *http.Response) error {
 	if res.StatusCode >= 300 && res.StatusCode < 400 {
 		_ = res.Body.Close()
 		return fmt.Errorf("%w: upstream returned HTTP %d", ErrRedirectDisallowed, res.StatusCode)
@@ -845,8 +852,37 @@ func modifyUpstreamResponse(res *http.Response) error {
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
 		res.Header.Del("Content-Length")
 		res.ContentLength = -1
+		return nil
+	}
+	if res.StatusCode >= 400 && res.Body != nil {
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, defaultMaxErrorBodyBytes))
+		_ = res.Body.Close()
+		redacted := p.redact(string(raw))
+		res.Body = io.NopCloser(strings.NewReader(redacted))
+		res.ContentLength = int64(len(redacted))
+		res.Header.Set("Content-Length", strconv.Itoa(len(redacted)))
+		res.Header.Del("Content-Encoding")
+		for k, vals := range res.Header {
+			for i, v := range vals {
+				vals[i] = p.redact(v)
+			}
+			res.Header[k] = vals
+		}
 	}
 	return nil
+}
+
+func (p *DualBridgeProxy) redact(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	if p != nil && p.classifier != nil {
+		return p.classifier.Redact(raw)
+	}
+	if p != nil && p.registry != nil && p.registry.classifier != nil {
+		return p.registry.classifier.Redact(raw)
+	}
+	return secretclassifier.New().Redact(raw)
 }
 
 func rewriteUpstreamRequest(pr *httputil.ProxyRequest, route NormalizedRoute, upstream parsedUpstream, body []byte) {

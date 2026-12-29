@@ -151,6 +151,9 @@ func findMatchingPattern(patterns []string, filePath string) string {
 // enforcement and deterministic go.mod section guards (replace/exclude/tool/toolchain).
 func EvaluateStep2ProtectedAndManifests(ctx context.Context, req GateRequest, diff DiffSummary) StepOutcome {
 	if req.HasAllowGateChange {
+		if err := workflow.CheckTaintedPrivilegedAction(req.Taint, workflow.PrivilegedActionProtectedPathEdit, req.TaintApprovals); err != nil {
+			return *failStep(2, "protected_paths", VerdictTerminalPolicy, "gate_tainted_privilege_denied", err.Error())
+		}
 		return StepOutcome{
 			Step:    2,
 			Name:    "protected_paths",
