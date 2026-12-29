@@ -77,9 +77,9 @@ func driveACP(ctx context.Context, run *agentruntime.StdioRun, saved string) err
 			return fmt.Errorf("acp session/new: %w", err)
 		}
 		_ = json.Unmarshal(res, &sr)
-	}
-	if strings.TrimSpace(sr.SessionID) == "" {
-		return errors.New("acp session/new returned empty sessionId")
+		if strings.TrimSpace(sr.SessionID) == "" {
+			return errors.New("acp session/new returned empty sessionId")
+		}
 	}
 	run.SetSessionID(sr.SessionID)
 	run.Append(agentruntime.StreamEvent{Type: agentruntime.StreamEventStatus, Content: "session_ready"})

@@ -682,21 +682,15 @@ func TestWiringSmoke_PerLaneAdapterRegistryAndCrossVendorRouting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildLiveAdapterRegistry: %v", err)
 	}
-	for _, want := range []struct {
-		typ      config.AdapterType
-		reattach bool
-	}{{config.AdapterOpenCode, true}, {config.AdapterACP, false}, {config.AdapterClaudeCode, false}, {config.AdapterCodex, false}} {
-		if a := adapters[want.typ]; a == nil || !a.Capabilities().SupportsStreaming || !a.Capabilities().SupportsROPolicy || a.Capabilities().SupportsReattach != want.reattach {
-			t.Fatalf("adapter %q missing or bad capabilities", want.typ)
+	for typ, reattach := range map[config.AdapterType]bool{config.AdapterOpenCode: true, config.AdapterACP: false, config.AdapterClaudeCode: false, config.AdapterCodex: false} {
+		if a := adapters[typ]; a == nil || !a.Capabilities().SupportsStreaming || !a.Capabilities().SupportsROPolicy || a.Capabilities().SupportsReattach != reattach {
+			t.Fatalf("adapter %q bad capabilities", typ)
 		}
 	}
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	opsState, budget, _, _ := initDryRunOpsStores(cfg, logger, secretclassifier.New())
 	ff := initDryRunForge(cfg.EnrolledRepos)
-	svc, err := factory.NewService(factory.ServiceConfig{
-		DaemonConfig: cfg, Backend: factory.NewMemoryBackend(factory.MemoryBackendConfig{}), GitForge: ff, WorkTracker: ff,
-		Adapters: adapters, Budget: budget, OpsState: opsState, DockerRunner: dockerRunner, DataDir: dirs.root, Logger: logger,
-	})
+	svc, err := factory.NewService(factory.ServiceConfig{DaemonConfig: cfg, Backend: factory.NewMemoryBackend(factory.MemoryBackendConfig{}), GitForge: ff, WorkTracker: ff, Adapters: adapters, Budget: budget, OpsState: opsState, DockerRunner: dockerRunner, DataDir: dirs.root, Logger: logger})
 	if err != nil {
 		t.Fatalf("factory.NewService: %v", err)
 	}

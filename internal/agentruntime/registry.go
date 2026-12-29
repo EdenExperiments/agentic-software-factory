@@ -1,6 +1,7 @@
 package agentruntime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -58,19 +59,15 @@ func (r *AdapterRegistry) ResolveForLane(execCfg config.ExecutionConfig, lane co
 }
 
 func (r *AdapterRegistry) CancelRun(ctx context.Context, runID string) error {
-	if r == nil {
-		return fmt.Errorf("%w: %s", ErrRunNotFound, runID)
-	}
 	var lastErr error
-	for _, adp := range r.adapters {
-		if err := adp.Cancel(ctx, runID); err == nil {
-			return nil
-		} else if !errors.Is(err, ErrRunNotFound) {
-			lastErr = err
+	if r != nil {
+		for _, adp := range r.adapters {
+			if err := adp.Cancel(ctx, runID); err == nil {
+				return nil
+			} else if !errors.Is(err, ErrRunNotFound) {
+				lastErr = err
+			}
 		}
 	}
-	if lastErr != nil {
-		return lastErr
-	}
-	return fmt.Errorf("%w: %s", ErrRunNotFound, runID)
+	return cmp.Or(lastErr, fmt.Errorf("%w: %s", ErrRunNotFound, runID))
 }

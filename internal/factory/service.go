@@ -280,8 +280,6 @@ func resolveServiceAdapters(cfg ServiceConfig, defaultRepo config.RepoConfig) (*
 	}
 	return agentruntime.NewAdapterRegistry(map[config.AdapterType]agentruntime.AgentExecutionPort{def: cfg.Agent})
 }
-
-// ResolveAdapterForLane resolves the configured AgentExecutionPort for lane from repoCfg, failing closed if unregistered.
 func (s *Service) ResolveAdapterForLane(repoCfg config.RepoConfig, lane config.Lane) (config.AdapterType, agentruntime.AgentExecutionPort, error) {
 	if s == nil || s.adapters == nil {
 		return "", nil, workflow.NewWorkflowError(workflow.ErrorClassTerminalPolicy, "adapter_not_registered", "adapter registry not initialized", agentruntime.ErrAdapterNotRegistered)

@@ -66,11 +66,10 @@ func (l *DockerStdioLauncher) BuildArgs(ctx context.Context, spec ContainerLaunc
 	if interactive {
 		args = slices.Insert(slices.Clone(args), idx+1, "-i")
 	}
-	name := spec.ContainerName
 	if ni := slices.Index(args, "--name"); ni >= 0 && ni+1 < len(args) {
-		name = args[ni+1]
+		return args, args[ni+1], nil
 	}
-	return args, name, nil
+	return args, spec.ContainerName, nil
 }
 func (l *DockerStdioLauncher) Start(ctx context.Context, spec ContainerLaunchSpec, interactive bool) (*StdioProcess, error) {
 	args, name, err := l.BuildArgs(ctx, spec, interactive)
@@ -143,7 +142,7 @@ func NewStdioAdapterBase(opts StdioAdapterOptions) (*StdioAdapterBase, error) {
 	return &StdioAdapterBase{opts: opts, runs: map[string]*StdioRun{}, sessions: map[string]string{}}, nil
 }
 func (*StdioAdapterBase) Capabilities() AdapterCapabilities {
-	return AdapterCapabilities{SupportsStreaming: true, SupportsReattach: false, SupportsROPolicy: true}
+	return AdapterCapabilities{SupportsStreaming: true, SupportsROPolicy: true}
 }
 func (b *StdioAdapterBase) SavedSession(s string) string {
 	b.mu.Lock()
@@ -180,14 +179,9 @@ func (b *StdioAdapterBase) Cancel(ctx context.Context, id string) error {
 	r.setTerminal(RunStateCancelled, 130, "run cancelled", "")
 	r.cancelCtx()
 	r.writeMu.Lock()
-	if r.Proc.Stdin != nil {
-		_ = r.Proc.Stdin.Close()
-	}
+	closeIf(r.Proc.Stdin)
 	r.writeMu.Unlock()
 	r.stop(ctx)
-	if r.Proc.Stdout != nil {
-		_ = r.Proc.Stdout.Close()
-	}
 	<-r.doneCh
 	return nil
 }
@@ -214,11 +208,8 @@ func (b *StdioAdapterBase) Launch(ctx context.Context, req RunRequest, prefix st
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return RunHandle{}, err
-	}
 	spec, err := b.buildLaunchSpec(req, prefix, cmd)
-	if err != nil {
+	if err := cmp.Or(ctx.Err(), err); err != nil {
 		return RunHandle{}, err
 	}
 	b.mu.Lock()
@@ -240,9 +231,8 @@ func (b *StdioAdapterBase) Launch(ctx context.Context, req RunRequest, prefix st
 		b.mu.Unlock()
 		return RunHandle{}, err
 	}
-	now := time.Now().UTC()
-	h := RunHandle{RunID: req.RunID, SessionScope: req.SessionScope, Scope: req.Scope, ContainerID: proc.ContainerID, ContainerName: proc.ContainerName, StartedAt: now}
-	run := &StdioRun{Req: req, ReadOnly: IsReadOnlyRequest(req), Proc: proc, base: b, runCtx: runCtx, cancelCtx: cancelFn, doneCh: make(chan struct{}), eventsCh: make(chan StreamEvent, 1024), status: RunStatus{RunID: req.RunID, State: RunStateRunning, ContainerID: h.ContainerID, ContainerName: h.ContainerName, StartedAt: now}}
+	h := RunHandle{RunID: req.RunID, SessionScope: req.SessionScope, Scope: req.Scope, ContainerID: proc.ContainerID, ContainerName: proc.ContainerName, StartedAt: time.Now().UTC()}
+	run := &StdioRun{Req: req, ReadOnly: IsReadOnlyRequest(req), Proc: proc, base: b, runCtx: runCtx, cancelCtx: cancelFn, doneCh: make(chan struct{}), eventsCh: make(chan StreamEvent, 1024), status: RunStatus{RunID: req.RunID, State: RunStateRunning, ContainerID: h.ContainerID, ContainerName: h.ContainerName, StartedAt: h.StartedAt}}
 	b.mu.Lock()
 	b.runs[req.RunID] = run
 	b.mu.Unlock()
@@ -251,11 +241,8 @@ func (b *StdioAdapterBase) Launch(ctx context.Context, req RunRequest, prefix st
 }
 func (b *StdioAdapterBase) buildLaunchSpec(req RunRequest, prefix string, cmd []string) (ContainerLaunchSpec, error) {
 	img := cmp.Or(strings.TrimSpace(req.Image), strings.TrimSpace(b.opts.DefaultImage))
-	if err := errors.Join(req.Validate(), ValidateExtraEnvNoSecrets(req.ExtraEnv)); err != nil {
-		return ContainerLaunchSpec{}, err
-	}
-	if img == "" {
-		return ContainerLaunchSpec{}, errors.New("container image is required")
+	if err := errors.Join(req.Validate(), ValidateExtraEnvNoSecrets(req.ExtraEnv)); err != nil || img == "" {
+		return ContainerLaunchSpec{}, cmp.Or(err, errors.New("container image is required"))
 	}
 	runID, _ := ParseCanonicalRunID(req.RunID)
 	cName, err := runID.ContainerName(prefix)
@@ -266,11 +253,10 @@ func (b *StdioAdapterBase) buildLaunchSpec(req RunRequest, prefix string, cmd []
 	if !ro && strings.TrimSpace(req.OutputDir) != "" {
 		finalCmd = ExitWrapperScriptSpec(DefaultWorkspaceMountPath, DefaultOutputMountPath, "").WrapCommand(finalCmd)
 	}
-	var sessVol *SessionVolumeSpec
+	spec := ContainerLaunchSpec{RunID: runID, SessionScope: CanonicalRunID(strings.TrimSpace(req.SessionScope)), ContainerName: cName, Scope: req.Scope, Lane: req.Lane, Image: img, WorkspaceDir: req.WorkspaceDir, WorkspaceReadOnly: ro, OutputDir: req.OutputDir, CacheMounts: CacheMountSpec{GoModCacheDir: req.GoModCacheDir, GoCacheDir: req.GoCacheDir}, NetworkNone: b.opts.NetworkNone, Command: finalCmd, Env: cloneStringMap(req.ExtraEnv), Labels: cloneStringMap(req.Labels), AutoRemove: true}
 	if strings.TrimSpace(req.SessionDir) != "" {
-		sessVol = &SessionVolumeSpec{Type: MountTypeBind, Source: req.SessionDir, ScopeID: req.SessionScope, Resume: req.ResumeSession}
+		spec.SessionVolume = &SessionVolumeSpec{Type: MountTypeBind, Source: req.SessionDir, ScopeID: req.SessionScope, Resume: req.ResumeSession}
 	}
-	spec := ContainerLaunchSpec{RunID: runID, SessionScope: CanonicalRunID(strings.TrimSpace(req.SessionScope)), ContainerName: cName, Scope: req.Scope, Lane: req.Lane, Image: img, WorkspaceDir: req.WorkspaceDir, WorkspaceReadOnly: ro, OutputDir: req.OutputDir, SessionVolume: sessVol, CacheMounts: CacheMountSpec{GoModCacheDir: req.GoModCacheDir, GoCacheDir: req.GoCacheDir}, NetworkNone: b.opts.NetworkNone, Command: finalCmd, Env: cloneStringMap(req.ExtraEnv), Labels: cloneStringMap(req.Labels), AutoRemove: true}
 	if !b.opts.NetworkNone {
 		spec.LLMProxyURL, spec.ProxyAuthCred, spec.RequireProxyCred, spec.RegProxyURL = req.LLMProxyURL, req.RunCred, strings.TrimSpace(req.RunCred) != "", req.RegProxyURL
 	}
@@ -332,7 +318,7 @@ func (r *StdioRun) RecordUsage(u core.LLMUsage) {
 	r.Append(StreamEvent{Type: StreamEventUsage, Usage: &UsageReport{RunID: r.Req.RunID, Model: r.Req.Model, Usage: u, TotalTokens: tot, Source: r.base.opts.UsageSource}})
 }
 func (r *StdioRun) HandleTool(tool, filePath, cmd, out string, exitCode int, isResult bool) error {
-	if r.ReadOnly && !IsActionPermitted(tool, true) {
+	if r.ReadOnly && (!isResult || tool != "") && !IsActionPermitted(tool, true) {
 		return workflow.NewWorkflowError(workflow.ErrorClassTerminalPolicy, "readonly_policy_violation", fmt.Sprintf("read-only lane attempted forbidden tool %q", tool), nil)
 	}
 	if !isResult {
@@ -365,29 +351,43 @@ func (r *StdioRun) WriteJSON(v any) error {
 	return err
 }
 func (r *StdioRun) execute(ctx context.Context, driveFn func(context.Context, *StdioRun) error) {
-	defer func() { r.cancelCtx(); close(r.eventsCh); close(r.doneCh) }()
-	driveErr := driveFn(ctx, r)
-	r.writeMu.Lock()
-	if r.Proc.Stdin != nil {
-		_ = r.Proc.Stdin.Close()
-	}
-	r.writeMu.Unlock()
-	if driveErr != nil {
-		r.stop(context.WithoutCancel(ctx))
-		if r.Proc.Stdout != nil {
-			_ = r.Proc.Stdout.Close()
+	stopDone := make(chan struct{})
+	stopWatch := context.AfterFunc(ctx, func() { defer close(stopDone); r.stop(context.Background()) })
+	defer func() {
+		if !stopWatch() {
+			<-stopDone
 		}
+		r.cancelCtx()
+		close(r.eventsCh)
+		close(r.doneCh)
+	}()
+	driveErr, ctxErr := driveFn(ctx, r), ctx.Err()
+	if driveErr != nil || ctxErr != nil {
+		r.cancelCtx()
+		r.stop(context.WithoutCancel(ctx))
+	}
+	r.writeMu.Lock()
+	closeIf(r.Proc.Stdin)
+	r.writeMu.Unlock()
+	if r.Proc.Stdout != nil {
+		_, _ = io.Copy(io.Discard, r.Proc.Stdout)
 	}
 	var waitErr error
 	if r.Proc.Wait != nil {
 		waitErr = r.Proc.Wait()
 	}
+	if waitErr != nil {
+		r.stop(context.WithoutCancel(ctx))
+	}
+	r.finish(ctxErr, cmp.Or(driveErr, waitErr, ctxErr))
+}
+func (r *StdioRun) finish(ctxErr, err error) {
 	ev := StreamEvent{RunID: r.Req.RunID, Timestamp: time.Now().UTC(), Final: true}
-	if err := cmp.Or(driveErr, waitErr); err != nil {
+	if err != nil {
 		st := RunStateFailed
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctxErr, context.DeadlineExceeded) {
 			st = RunStateTimedOut
-		} else if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		} else if errors.Is(err, context.Canceled) || errors.Is(ctxErr, context.Canceled) {
 			st = RunStateCancelled
 		}
 		r.setTerminal(st, 1, string(st), err.Error())
@@ -413,7 +413,7 @@ func (r *StdioRun) setTerminal(state RunState, exitCode int, msg, errMsg string)
 		r.status.Error = redactCredentials(errMsg, r.Req.RunCred)
 	}
 	if bp := filepath.Join(strings.TrimSpace(r.Req.OutputDir), "run.bundle"); strings.TrimSpace(r.Req.OutputDir) != "" {
-		if info, e := os.Stat(bp); e == nil && !info.IsDir() {
+		if i, e := os.Stat(bp); e == nil && !i.IsDir() {
 			r.status.BundlePath = bp
 		}
 	}
@@ -427,4 +427,9 @@ func (r *StdioRun) stop(ctx context.Context) {
 			_ = r.base.opts.Launcher.StopAndRemove(stopCtx, ref)
 		}
 	})
+}
+func closeIf(c io.Closer) {
+	if c != nil {
+		_ = c.Close()
+	}
 }

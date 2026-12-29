@@ -37,8 +37,8 @@ func NewCodexAdapter(opts agentruntime.StdioAdapterOptions) (*Adapter, error) {
 
 func newAdapter(h Harness, opts agentruntime.StdioAdapterOptions) (*Adapter, error) {
 	bin := map[Harness]string{HarnessClaudeCode: "claude", HarnessCodex: "codex"}[h]
-	if len(opts.Command) > 0 && strings.TrimSpace(opts.Command[0]) != "" {
-		bin = strings.TrimSpace(opts.Command[0])
+	if len(opts.Command) > 0 {
+		bin = cmp.Or(strings.TrimSpace(opts.Command[0]), bin)
 	}
 	opts.UsageSource = string(h) + "_stream"
 	if len(opts.DefaultModels) == 0 {
@@ -92,8 +92,8 @@ func buildCLICommand(h Harness, bin string, req agentruntime.RunRequest, ro bool
 	}
 	cmd := []string{bin, "--print", "--output-format", "stream-json", "--verbose"}
 	for _, kv := range [][2]string{{"--model", modelID}, {"--append-system-prompt", req.SystemPrompt}, {"--resume", saved}} {
-		if strings.TrimSpace(kv[1]) != "" {
-			cmd = append(cmd, kv[0], strings.TrimSpace(kv[1]))
+		if v := strings.TrimSpace(kv[1]); v != "" {
+			cmd = append(cmd, kv[0], v)
 		}
 	}
 	if ro {
@@ -154,7 +154,7 @@ func handleClaudeFrame(run *agentruntime.StdioRun, f *cliFrame) error {
 	case "assistant":
 		return handleClaudeAssistant(run, f.Message)
 	case "tool_result":
-		return run.HandleTool("tool", "", f.Command, f.Output, f.ExitCode, true)
+		return run.HandleTool("", "", f.Command, f.Output, f.ExitCode, true)
 	case "result":
 		if f.Usage != nil || f.TotalCostUSD > 0 {
 			run.RecordUsage(f.Usage.toCore(f.TotalCostUSD))
@@ -182,7 +182,8 @@ func handleClaudeAssistant(run *agentruntime.StdioRun, raw json.RawMessage) erro
 		} else if b.Type == "tool_use" {
 			fp1, _ := b.Input["file_path"].(string)
 			fp2, _ := b.Input["path"].(string)
-			if err := run.HandleTool(b.Name, cmp.Or(fp1, fp2), "", "", 0, false); err != nil {
+			cmd, _ := b.Input["command"].(string)
+			if err := run.HandleTool(b.Name, cmp.Or(fp1, fp2), cmd, "", 0, false); err != nil {
 				return err
 			}
 		}
@@ -200,12 +201,11 @@ func handleCodexFrame(run *agentruntime.StdioRun, f *cliFrame) error {
 		if f.Item == nil {
 			return nil
 		}
-		it := f.Item
-		if it.Type == "agent_message" || it.Type == "reasoning" {
-			run.Append(agentruntime.StreamEvent{Type: agentruntime.StreamEventOutput, Content: it.Text})
+		if f.Item.Type == "agent_message" || f.Item.Type == "reasoning" {
+			run.Append(agentruntime.StreamEvent{Type: agentruntime.StreamEventOutput, Content: f.Item.Text})
 			return nil
 		}
-		return run.HandleTool(cmp.Or(it.Tool, it.Type), it.Path, it.Command, it.AggregatedOutput, it.ExitCode, f.Type == "item.completed" && it.Type == "command_execution")
+		return run.HandleTool(cmp.Or(f.Item.Tool, f.Item.Type), f.Item.Path, f.Item.Command, f.Item.AggregatedOutput, f.Item.ExitCode, f.Type == "item.completed" && f.Item.Type == "command_execution")
 	case "turn.completed":
 		if f.Usage != nil {
 			run.RecordUsage(f.Usage.toCore(0))

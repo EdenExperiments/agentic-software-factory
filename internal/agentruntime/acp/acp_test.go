@@ -28,17 +28,17 @@ type fakeACP struct {
 	mu      sync.Mutex
 	specs   map[string]agentruntime.ContainerLaunchSpec
 	inter   map[string]bool
-	behs    map[string]*acpBeh
+	behs    map[string]acpBeh
 	granted map[string]bool
 	loaded  []string
+	usage   agentruntime.UsageReport
 }
-type stubUsage struct{ rep agentruntime.UsageReport }
 
-func (s stubUsage) GetRunUsage(_ context.Context, _ string) (agentruntime.UsageReport, bool, error) {
-	return s.rep, true, nil
-}
-func (l *fakeACP) set(id string, b *acpBeh)                        { l.mu.Lock(); l.behs[id] = b; l.mu.Unlock() }
+func (l *fakeACP) set(id string, b acpBeh)                         { l.mu.Lock(); l.behs[id] = b; l.mu.Unlock() }
 func (l *fakeACP) StopAndRemove(_ context.Context, _ string) error { return nil }
+func (l *fakeACP) GetRunUsage(_ context.Context, _ string) (agentruntime.UsageReport, bool, error) {
+	return l.usage, l.usage.Usage.InputTokens > 0, nil
+}
 func (l *fakeACP) Start(ctx context.Context, spec agentruntime.ContainerLaunchSpec, interactive bool) (*agentruntime.StdioProcess, error) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
@@ -47,9 +47,6 @@ func (l *fakeACP) Start(ctx context.Context, spec agentruntime.ContainerLaunchSp
 	l.specs[id], l.inter[id] = spec, interactive
 	beh := l.behs[id]
 	l.mu.Unlock()
-	if beh == nil {
-		beh = &acpBeh{}
-	}
 	done := make(chan error, 1)
 	go func() {
 		defer func() { _ = outW.Close(); _ = inR.Close(); done <- nil }()
@@ -106,7 +103,7 @@ func (l *fakeACP) Start(ctx context.Context, spec agentruntime.ContainerLaunchSp
 func TestAcpAdapter_ContractAndPolicies(t *testing.T) {
 	t.Parallel()
 	newL := func() *fakeACP {
-		return &fakeACP{specs: map[string]agentruntime.ContainerLaunchSpec{}, inter: map[string]bool{}, behs: map[string]*acpBeh{}, granted: map[string]bool{}}
+		return &fakeACP{specs: map[string]agentruntime.ContainerLaunchSpec{}, inter: map[string]bool{}, behs: map[string]acpBeh{}, granted: map[string]bool{}}
 	}
 	contract.RunAdapterContractSuite(t, func(t *testing.T) contract.ContractHarness {
 		l := newL()
@@ -114,15 +111,16 @@ func TestAcpAdapter_ContractAndPolicies(t *testing.T) {
 		return contract.ContractHarness{
 			Adapter: adp,
 			SetupBlockingRun: func(_ *testing.T, r agentruntime.RunRequest) {
-				l.set(r.RunID, &acpBeh{block: make(chan struct{}), ready: make(chan struct{})})
+				l.set(r.RunID, acpBeh{block: make(chan struct{}), ready: make(chan struct{})})
 			},
 			WaitRunning: func(_ *testing.T, id string) { l.mu.Lock(); ch := l.behs[id].ready; l.mu.Unlock(); <-ch },
 			SetupReadOnlyViolation: func(_ *testing.T, r agentruntime.RunRequest) func(*testing.T) {
-				l.set(r.RunID, &acpBeh{roKind: "edit"})
+				l.set(r.RunID, acpBeh{roKind: "edit"})
 				return func(t *testing.T) {
 					l.mu.Lock()
-					defer l.mu.Unlock()
-					if !l.specs[r.RunID].WorkspaceReadOnly || !l.inter[r.RunID] || l.granted[r.RunID] {
+					ok := l.specs[r.RunID].WorkspaceReadOnly && l.inter[r.RunID] && !l.granted[r.RunID]
+					l.mu.Unlock()
+					if !ok {
 						t.Fatalf("expected RO+interactive+denied")
 					}
 				}
@@ -130,10 +128,11 @@ func TestAcpAdapter_ContractAndPolicies(t *testing.T) {
 		}
 	})
 	l := newL()
-	adp, _ := acp.NewAdapter(agentruntime.StdioAdapterOptions{Launcher: l, UsageReader: stubUsage{agentruntime.UsageReport{Usage: core.LLMUsage{InputTokens: 99, OutputTokens: 11, CostUSD: 0.25}}}, DefaultImage: testImage})
+	l.usage = agentruntime.UsageReport{Usage: core.LLMUsage{InputTokens: 99, OutputTokens: 11, CostUSD: 0.25}}
+	adp, _ := acp.NewAdapter(agentruntime.StdioAdapterOptions{Launcher: l, UsageReader: l, DefaultImage: testImage})
 	for _, kind := range []string{"delete", "move", "execute"} {
 		id := "acp-ro-" + kind
-		l.set(id, &acpBeh{roKind: kind})
+		l.set(id, acpBeh{roKind: kind})
 		_, _ = adp.Submit(t.Context(), agentruntime.RunRequest{RunID: id, Lane: config.LaneReviewer, Scope: agentruntime.RunScopeWriter, WorkspaceDir: t.TempDir(), Prompt: "r"})
 		ch, _ := adp.Stream(t.Context(), id)
 		for range ch {
@@ -143,7 +142,7 @@ func TestAcpAdapter_ContractAndPolicies(t *testing.T) {
 		}
 	}
 	sessDir := t.TempDir()
-	l.set("acp-wd-1", &acpBeh{checks: 3, block: make(chan struct{})})
+	l.set("acp-wd-1", acpBeh{checks: 3, block: make(chan struct{})})
 	_, _ = adp.Submit(t.Context(), agentruntime.RunRequest{RunID: "acp-wd-1", Lane: config.LaneWriter, Scope: agentruntime.RunScopeWriter, WorkspaceDir: t.TempDir(), SessionDir: sessDir, Prompt: "f"})
 	stream, _ := adp.Stream(t.Context(), "acp-wd-1")
 	dec := agentruntime.NewTrajectoryWatchdog(agentruntime.WatchdogOptions{RunID: "acp-wd-1", Config: config.TrajectoryWatchdogConfig{Enabled: true, MaxIdenticalCheckFailures: 3, EscalateModelOnce: true}, Cancel: adp.Cancel}).Monitor(t.Context(), stream)
