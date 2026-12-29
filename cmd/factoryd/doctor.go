@@ -18,6 +18,7 @@ import (
 	"syscall"
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 )
 
@@ -295,6 +296,19 @@ func isOverlayDriver(driver string) bool {
 }
 
 func checkDualBridgeBindability(ctx context.Context, cfg config.DaemonConfig, probes DoctorProbes) DoctorCheck {
+	if cfg.LLMProxy.EffectiveTransportMode() == config.LLMProxyTransportContainerizedHostGateway {
+		wAddr, uAddr, _, _, err := llmproxy.ResolveProxyTransport(cfg.LLMProxy)
+		if err != nil {
+			return DoctorCheck{
+				Name:    "dual_bridge_bind",
+				Status:  CheckFail,
+				Summary: "containerized_host_gateway listener configuration failed validation",
+				Detail:  err.Error(),
+			}
+		}
+		return summarizeBridgeBindProbes(wAddr, probes.ProbeTCPBind(ctx, wAddr), uAddr, probes.ProbeTCPBind(ctx, uAddr))
+	}
+
 	bridgeCfg, err := agentruntime.BridgeConfigFromLLMProxy(cfg.LLMProxy)
 	if err != nil {
 		return DoctorCheck{

@@ -108,3 +108,38 @@ func TestParseDaemonAndRepo_ProvidersExampleAndExtensions(t *testing.T) {
 		t.Fatalf("nil alias resolve failed: %v", err)
 	}
 }
+
+func TestLLMProxyTransportModeAndHostGateway(t *testing.T) {
+	if !LLMProxyTransportNativeBridge.IsValid() || !LLMProxyTransportContainerizedHostGateway.IsValid() ||
+		LLMProxyTransportMode("").IsValid() || LLMProxyTransportMode("host").IsValid() {
+		t.Fatal("unexpected transport mode validity")
+	}
+	if (LLMProxyConfig{}).EffectiveTransportMode() != LLMProxyTransportNativeBridge ||
+		(LLMProxyConfig{TransportMode: " CONTAINERIZED_HOST_GATEWAY "}).EffectiveTransportMode() != LLMProxyTransportContainerizedHostGateway ||
+		(LLMProxyConfig{}).EffectiveHostGatewayHost() != "host.docker.internal" ||
+		(LLMProxyConfig{HostGatewayHost: " factoryd "}).EffectiveHostGatewayHost() != "factoryd" {
+		t.Fatal("unexpected transport mode or host_gateway_host default/trim")
+	}
+	for _, valid := range []string{"host.docker.internal", "factoryd", "127.0.0.1", "10.200.28.2", "myhost.local"} {
+		if err := ValidateHostGatewayHost(valid); err != nil {
+			t.Errorf("valid host_gateway_host %q failed: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"", " ", "host/path", "host:18080", "0.0.0.0", "169.254.169.254", "evil.example.com", "8.8.8.8"} {
+		if err := ValidateHostGatewayHost(invalid); err == nil {
+			t.Errorf("invalid host_gateway_host %q accepted", invalid)
+		}
+	}
+	gwYAML := strings.Replace(exampleDaemonYAML, "  writer_subnet:", "  transport_mode: \"containerized_host_gateway\"\n  host_gateway_host: \" factoryd \"\n  writer_subnet:", 1)
+	if cfg, err := ParseDaemonConfig([]byte(gwYAML)); err != nil || cfg.LLMProxy.TransportMode != LLMProxyTransportContainerizedHostGateway || cfg.LLMProxy.HostGatewayHost != "factoryd" {
+		t.Fatalf("ParseDaemonConfig(containerized_host_gateway) err=%v cfg=%+v", err, cfg.LLMProxy)
+	}
+	for _, inject := range []string{
+		"  transport_mode: \"invalid\"\n  writer_subnet:",
+		"  host_gateway_host: \"evil.example.com\"\n  writer_subnet:",
+	} {
+		if _, err := ParseDaemonConfig([]byte(strings.Replace(exampleDaemonYAML, "  writer_subnet:", inject, 1))); err == nil {
+			t.Errorf("expected error for %q", inject)
+		}
+	}
+}

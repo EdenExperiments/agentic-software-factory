@@ -70,6 +70,14 @@ func (c CLI) Run(ctx context.Context, args []string) int {
 	switch subcmd {
 	case "help":
 		return c.execHelp(subArgs)
+	case "init":
+		return c.execInit(shared, subArgs)
+	case "config":
+		return c.execConfig(shared, subArgs)
+	case "status", "pause", "drain", "resume", "tasks":
+		return c.execOpsCommand(ctx, subcmd, shared, subArgs)
+	case "smoke-stub":
+		return c.execSmokeStub(ctx, subArgs)
 	case "doctor":
 		return c.execDoctor(ctx, shared, subArgs)
 	case "migrate":
@@ -130,15 +138,9 @@ func registerCommonFlags(fs *flag.FlagSet, dst *commonFlags, includeDryRun, incl
 
 func (c CLI) execHelp(args []string) int {
 	if len(args) > 0 {
-		switch strings.TrimSpace(args[0]) {
-		case "run":
-			_, _ = io.WriteString(c.Stdout, subcommandUsage("run"))
-			return 0
-		case "migrate":
-			_, _ = io.WriteString(c.Stdout, subcommandUsage("migrate"))
-			return 0
-		case "doctor":
-			_, _ = io.WriteString(c.Stdout, subcommandUsage("doctor"))
+		name := strings.TrimSpace(args[0])
+		if name != "" {
+			_, _ = io.WriteString(c.Stdout, subcommandUsage(name))
 			return 0
 		}
 	}
@@ -301,10 +303,18 @@ func topLevelUsage() string {
   factoryd <command> [flags]
 
 Commands:
-  run       Start the factoryd daemon
-  migrate   Apply embedded PostgreSQL goose and River schema migrations
-  doctor    Verify native Linux/WSL2 dockerd, bridges, RAM, secret permissions, and ext4 data_dir
-  help      Show help for factoryd or a subcommand
+  init        Generate starter factoryd.yaml, optional /factory.yml, and 0600 credentials
+  config      Validate factoryd.yaml and optional /factory.yml (config validate)
+  run         Start the factoryd daemon
+  migrate     Apply embedded PostgreSQL goose and River schema migrations
+  doctor      Verify Docker transport, bridges, RAM, secret permissions, and ext4 data_dir
+  status      Query daemon operational state and metrics via local Ops API
+  pause       Pause task dispatch via authenticated Ops API
+  drain       Gracefully drain in-flight episodes via authenticated Ops API
+  resume      Resume task dispatch via authenticated Ops API
+  tasks       List active/queued tasks via Ops API
+  smoke-stub  Run deterministic keyless modelstub or gitstub HTTP server for smoke tests
+  help        Show help for factoryd or a subcommand
 
 Flags:
   --config <path>     Path to factoryd.yaml configuration file
@@ -317,6 +327,14 @@ Flags:
 
 func subcommandUsage(name string) string {
 	switch name {
+	case "init":
+		return "Usage:\n  factoryd init [--config factoryd.yaml] [--repo-config factory.yml] [--env-file .env] [--signing-key key.pem] [--repo owner/name] [--transport native_bridge|containerized_host_gateway] [--interactive] [--force] [--json]\n"
+	case "config":
+		return "Usage:\n  factoryd config validate --config <path> [--repo-config <path>] [--repo owner/name] [--json]\n"
+	case "status", "pause", "drain", "resume", "tasks":
+		return fmt.Sprintf("Usage:\n  factoryd %s [--ops-url http://127.0.0.1:8080] [--config <path>] [--env-file <path>] [--token <bearer>] [--actor <name>] [--reason <text>] [--timeout 15s] [--json]\n", name)
+	case "smoke-stub":
+		return "Usage:\n  factoryd smoke-stub --mode <model|git> --listen <host:port>\n"
 	case "run":
 		return `Usage:
   factoryd run --config <path> [--dry-run] [--env-file <path>] [--json] [--help]

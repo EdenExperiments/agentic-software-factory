@@ -109,6 +109,8 @@ func resolveEnvProvider(name string, proto config.ProviderProtocol, mode config.
 // DualBridgeProxyConfig configures DualBridgeProxy listeners, upstreams,
 // metering, and budget enforcement.
 type DualBridgeProxyConfig struct {
+	TransportMode        config.LLMProxyTransportMode
+	HostGatewayHost      string
 	WriterListenAddr     string
 	UntrustedListenAddr  string
 	AllowedEndpoints     []string
@@ -147,8 +149,12 @@ type parsedUpstream struct {
 // writer and untrusted --internal bridge addresses with host-only provider
 // credential injection, allowlists, 4-bucket metering, and budget enforcement.
 type DualBridgeProxy struct {
+	transportMode       config.LLMProxyTransportMode
+	hostGatewayHost     string
 	writerAddrConfig    string
 	untrustedAddrConfig string
+	writerSandboxURL    string
+	untrustedSandboxURL string
 	allowedEndpoints    []string
 	providers           map[metering.Provider]parsedUpstream
 	registry            *RunTokenRegistry
@@ -195,6 +201,16 @@ func NewDualBridgeProxy(cfg DualBridgeProxyConfig) (*DualBridgeProxy, error) {
 	if err := validateProxyNumbers(cfg); err != nil {
 		return nil, err
 	}
+	proxyNetCfg := config.LLMProxyConfig{
+		TransportMode:       cfg.TransportMode,
+		HostGatewayHost:     cfg.HostGatewayHost,
+		WriterListenAddr:    cfg.WriterListenAddr,
+		UntrustedListenAddr: cfg.UntrustedListenAddr,
+	}
+	writerAddr, untrustedAddr, writerURL, untrustedURL, err := ResolveProxyTransport(proxyNetCfg)
+	if err != nil {
+		return nil, err
+	}
 
 	clk := cfg.Clock
 	if clk == nil {
@@ -221,8 +237,12 @@ func NewDualBridgeProxy(cfg DualBridgeProxyConfig) (*DualBridgeProxy, error) {
 	}
 
 	p := &DualBridgeProxy{
-		writerAddrConfig:    defaultStr(cfg.WriterListenAddr, DefaultWriterListenAddr),
-		untrustedAddrConfig: defaultStr(cfg.UntrustedListenAddr, DefaultUntrustedListenAddr),
+		transportMode:       proxyNetCfg.EffectiveTransportMode(),
+		hostGatewayHost:     proxyNetCfg.EffectiveHostGatewayHost(),
+		writerAddrConfig:    writerAddr,
+		untrustedAddrConfig: untrustedAddr,
+		writerSandboxURL:    writerURL,
+		untrustedSandboxURL: untrustedURL,
 		allowedEndpoints:    append([]string(nil), cfg.AllowedEndpoints...),
 		providers:           upstreams,
 		registry:            reg,
@@ -369,6 +389,16 @@ func (p *DualBridgeProxy) UntrustedAddr() string {
 		return ""
 	}
 	return p.untrustedLn.Addr().String()
+}
+
+// WriterSandboxURL returns the container-facing HTTP URL for the writer proxy listener.
+func (p *DualBridgeProxy) WriterSandboxURL() string {
+	return sandboxURLForBoundAddr(p.transportMode, p.hostGatewayHost, p.WriterAddr(), p.writerSandboxURL)
+}
+
+// UntrustedSandboxURL returns the container-facing HTTP URL for the untrusted proxy listener.
+func (p *DualBridgeProxy) UntrustedSandboxURL() string {
+	return sandboxURLForBoundAddr(p.transportMode, p.hostGatewayHost, p.UntrustedAddr(), p.untrustedSandboxURL)
 }
 
 // Start synchronously binds both bridge listeners and starts serving HTTP traffic.

@@ -463,8 +463,12 @@ func runLiveDaemon(
 		"boot_id", bootID,
 		"data_dir", dirs.root,
 		"ops_listen_addr", cfg.Ops.ListenAddr,
+		"llm_transport_mode", cfg.LLMProxy.EffectiveTransportMode(),
+		"sandbox_provider", rtDeps.sandboxProvider.ProviderType(),
 		"writer_proxy_addr", llmDeps.proxy.WriterAddr(),
 		"untrusted_proxy_addr", llmDeps.proxy.UntrustedAddr(),
+		"writer_sandbox_url", llmDeps.proxy.WriterSandboxURL(),
+		"untrusted_sandbox_url", llmDeps.proxy.UntrustedSandboxURL(),
 		"enrolled_repos", len(enabledEnrolledRepos(cfg.EnrolledRepos)),
 		"webhook_enabled", servers.webhook != nil,
 		"review_store_mode", reviewMode,
@@ -676,7 +680,7 @@ func initLiveFactoryStack(
 		TokenProvider:     ghAuth.Token,
 		RepoTokenProvider: repoTokenFn,
 		LLMTokenRegistry:  llmDeps.tokenReg,
-		LLMProxyWriterURL: ensureHTTPURL(cfg.LLMProxy.WriterListenAddr, llmproxy.DefaultWriterListenAddr),
+		LLMProxyWriterURL: llmDeps.proxy.WriterSandboxURL(),
 		LLMCompletion:     llmDeps.directClient,
 		ReviewPort:        revDeps.reviewStack.svc,
 		PrePushReviewer:   revDeps.prePushReviewer,
@@ -833,6 +837,8 @@ func initLiveLLMDeps(
 	}
 	tokenReg := llmproxy.NewRunTokenRegistry(llmproxy.RegistryConfig{Classifier: classifier})
 	proxy, err := llmproxy.NewDualBridgeProxy(llmproxy.DualBridgeProxyConfig{
+		TransportMode:       cfg.LLMProxy.EffectiveTransportMode(),
+		HostGatewayHost:     cfg.LLMProxy.EffectiveHostGatewayHost(),
 		WriterListenAddr:    cfg.LLMProxy.WriterListenAddr,
 		UntrustedListenAddr: cfg.LLMProxy.UntrustedListenAddr,
 		AllowedEndpoints:    cfg.LLMProxy.AllowedEndpoints,
@@ -920,10 +926,11 @@ func reloadPricing(pricing *metering.PricingTable, pricingFile, cfgPath string, 
 }
 
 type liveRuntimeDeps struct {
-	dockerRunner *agentruntime.DockerRunner
-	cacheMgr     *cache.GoCacheManager
-	autoFixExec  agentruntime.ScratchCommandExecutor
-	ocAdapter    *opencode.OpenCodeAdapter
+	sandboxProvider agentruntime.SandboxProvider
+	dockerRunner    *agentruntime.DockerRunner
+	cacheMgr        *cache.GoCacheManager
+	autoFixExec     agentruntime.ScratchCommandExecutor
+	ocAdapter       *opencode.OpenCodeAdapter
 }
 
 func initLiveRuntimeDeps(
@@ -938,18 +945,16 @@ func initLiveRuntimeDeps(
 	if err != nil {
 		return nil, fmt.Errorf("build bridge config: %w", err)
 	}
-	reconciler, err := agentruntime.NewBridgeReconciler(cmdRunner, bridgeCfg)
+	_, _, writerURL, untrustedURL, err := llmproxy.ResolveProxyTransport(cfg.LLMProxy)
 	if err != nil {
-		return nil, fmt.Errorf("init bridge reconciler: %w", err)
+		return nil, fmt.Errorf("resolve llm proxy transport: %w", err)
 	}
-	if _, err := reconciler.Reconcile(ctx); err != nil {
-		return nil, fmt.Errorf("reconcile dual --internal bridges: %w", err)
-	}
-
-	dockerRunner, err := agentruntime.NewDockerRunner(cmdRunner, agentruntime.DockerRunnerConfig{
+	provider, err := agentruntime.NewSandboxProvider(agentruntime.SandboxProviderDocker, cmdRunner, agentruntime.DockerRunnerConfig{
+		TransportMode:               cfg.LLMProxy.EffectiveTransportMode(),
+		HostGatewayHost:             cfg.LLMProxy.EffectiveHostGatewayHost(),
 		Bridges:                     bridgeCfg,
-		WriterLLMProxyURL:           ensureHTTPURL(cfg.LLMProxy.WriterListenAddr, llmproxy.DefaultWriterListenAddr),
-		UntrustedLLMProxyURL:        ensureHTTPURL(cfg.LLMProxy.UntrustedListenAddr, llmproxy.DefaultUntrustedListenAddr),
+		WriterLLMProxyURL:           writerURL,
+		UntrustedLLMProxyURL:        untrustedURL,
 		WriterRuntime:               cfg.Sandbox.WriterRuntime,
 		PathARuntime:                cfg.Sandbox.PathARuntime,
 		RequireIsolatedPathARuntime: cfg.GitHub.AllowPublicRepos,
@@ -957,7 +962,14 @@ func initLiveRuntimeDeps(
 		TempRootDir:                 dirs.root,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("init docker runner: %w", err)
+		return nil, fmt.Errorf("init sandbox provider: %w", err)
+	}
+	if _, err := provider.ReconcileBridges(ctx); err != nil {
+		return nil, fmt.Errorf("reconcile dual --internal bridges: %w", err)
+	}
+	dockerRunner, ok := provider.(*agentruntime.DockerRunner)
+	if !ok {
+		return nil, fmt.Errorf("unsupported sandbox provider type %q", provider.ProviderType())
 	}
 	cacheMgr, err := cache.NewGoCacheManager(cache.ManagerConfig{RootDir: dirs.cache})
 	if err != nil {
@@ -978,18 +990,20 @@ func initLiveRuntimeDeps(
 	}
 
 	ocAdapter, err := opencode.NewAdapter(opencode.AdapterConfig{
-		Launcher:     dockerRunner,
-		UsageReader:  &registryUsageReader{registry: tokenReg},
-		DefaultImage: defaultImage,
+		Launcher:         provider,
+		ServerAuthReader: provider,
+		UsageReader:      &registryUsageReader{registry: tokenReg},
+		DefaultImage:     defaultImage,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init opencode adapter: %w", err)
 	}
 	return &liveRuntimeDeps{
-		dockerRunner: dockerRunner,
-		cacheMgr:     cacheMgr,
-		autoFixExec:  autoFixExec,
-		ocAdapter:    ocAdapter,
+		sandboxProvider: provider,
+		dockerRunner:    dockerRunner,
+		cacheMgr:        cacheMgr,
+		autoFixExec:     autoFixExec,
+		ocAdapter:       ocAdapter,
 	}, nil
 }
 

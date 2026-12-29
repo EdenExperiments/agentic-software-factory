@@ -157,6 +157,7 @@ func (s BridgeSpec) Validate() error {
 
 // BridgeConfig configures the dual --internal bridge reconciler.
 type BridgeConfig struct {
+	TransportMode   config.LLMProxyTransportMode
 	Writer          BridgeSpec
 	Untrusted       BridgeSpec
 	DockerEndpoint  string
@@ -166,6 +167,7 @@ type BridgeConfig struct {
 // DefaultBridgeConfig returns the canonical dual --internal bridge topology.
 func DefaultBridgeConfig() BridgeConfig {
 	return BridgeConfig{
+		TransportMode: config.LLMProxyTransportNativeBridge,
 		Writer: BridgeSpec{
 			Scope:   RunScopeWriter,
 			Name:    DefaultWriterBridgeName,
@@ -184,6 +186,10 @@ func DefaultBridgeConfig() BridgeConfig {
 // BridgeConfigFromLLMProxy derives a validated BridgeConfig from config.LLMProxyConfig.
 func BridgeConfigFromLLMProxy(cfg config.LLMProxyConfig) (BridgeConfig, error) {
 	out := DefaultBridgeConfig()
+	out.TransportMode = cfg.EffectiveTransportMode()
+	if !out.TransportMode.IsValid() {
+		return BridgeConfig{}, fmt.Errorf("invalid transport_mode %q", cfg.TransportMode)
+	}
 	if err := applyLLMProxyBridge(&out.Writer, cfg.WriterDockerNetwork, cfg.WriterSubnet, cfg.WriterListenAddr); err != nil {
 		return BridgeConfig{}, err
 	}
@@ -230,6 +236,9 @@ func deriveGatewayForSubnet(subnet, listenAddr string) (string, error) {
 
 // Validate checks both bridge specs, name uniqueness, and CIDR non-overlap.
 func (c BridgeConfig) Validate() error {
+	if c.TransportMode != "" && !c.TransportMode.IsValid() {
+		return fmt.Errorf("%w: unsupported transport_mode %q", ErrBridgeDrift, c.TransportMode)
+	}
 	if err := c.Writer.Validate(); err != nil {
 		return fmt.Errorf("writer bridge: %w", err)
 	}
@@ -376,11 +385,14 @@ func (r *BridgeReconciler) Config() BridgeConfig {
 	return r.cfg
 }
 
-// InspectHost runs `docker info --format {{json .}}`, fails closed against Docker
-// Desktop or macOS/Windows VM sockets, and detects storage quota support.
+// InspectHost runs `docker info --format {{json .}}`, verifies host isolation
+// constraints for the configured transport mode, and detects storage quota support.
 func (r *BridgeReconciler) InspectHost(ctx context.Context) (DockerHostInfo, error) {
-	if err := validateDockerEndpoint(r.cfg.DockerEndpoint); err != nil {
-		return DockerHostInfo{}, err
+	nativeOnly := r.effectiveTransportMode() == config.LLMProxyTransportNativeBridge
+	if nativeOnly {
+		if err := validateDockerEndpoint(r.cfg.DockerEndpoint); err != nil {
+			return DockerHostInfo{}, err
+		}
 	}
 	out, err := r.runner.Run(ctx, "docker", "info", "--format", "{{json .}}")
 	if err != nil {
@@ -400,10 +412,17 @@ func (r *BridgeReconciler) InspectHost(ctx context.Context) (DockerHostInfo, err
 			err,
 		)
 	}
-	if err := validateNativeLinuxDockerd(rawInfo); err != nil {
+	if err := validateDockerHost(rawInfo, nativeOnly); err != nil {
 		return DockerHostInfo{}, err
 	}
 	return r.buildHostInfo(rawInfo), nil
+}
+
+func (r *BridgeReconciler) effectiveTransportMode() config.LLMProxyTransportMode {
+	if r.cfg.TransportMode == "" {
+		return config.LLMProxyTransportNativeBridge
+	}
+	return r.cfg.TransportMode
 }
 
 // Reconcile verifies native dockerd guarantees and ensures both isolated bridges
@@ -480,7 +499,7 @@ func validateDockerEndpoint(endpoint string) error {
 	return nil
 }
 
-func validateNativeLinuxDockerd(info dockerInfoRaw) error {
+func validateDockerHost(info dockerInfoRaw, nativeOnly bool) error {
 	if len(info.ServerErrors) > 0 {
 		return workflow.NewWorkflowError(
 			workflow.ErrorClassTransientInfra,
@@ -497,13 +516,15 @@ func validateNativeLinuxDockerd(info dockerInfoRaw) error {
 			ErrUnsupportedDockerHost,
 		)
 	}
-	if reason, bad := detectDockerDesktopHost(info); bad {
-		return workflow.NewWorkflowError(
-			workflow.ErrorClassTerminalPolicy,
-			"docker_desktop_unsupported",
-			reason,
-			ErrUnsupportedDockerHost,
-		)
+	if nativeOnly {
+		if reason, bad := detectDockerDesktopHost(info); bad {
+			return workflow.NewWorkflowError(
+				workflow.ErrorClassTerminalPolicy,
+				"docker_desktop_unsupported",
+				reason,
+				ErrUnsupportedDockerHost,
+			)
+		}
 	}
 	if len(info.Plugins.Network) > 0 && !containsIgnoreCase(info.Plugins.Network, "bridge") {
 		return workflow.NewWorkflowError(
