@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
 
 // ErrStepNotFound indicates no checkpoint exists in factory.run_steps for (run_id, step_name).
@@ -46,6 +47,13 @@ type StepRecord struct {
 
 type stepFailurePayload struct {
 	Error string `json:"error"`
+}
+
+func encodeRedactedStepFailure(errMsg string, c *secretclassifier.Classifier) ([]byte, error) {
+	if c == nil {
+		c = secretclassifier.New()
+	}
+	return json.Marshal(stepFailurePayload{Error: c.Redact(errMsg)})
 }
 
 // EpisodeRequest carries durable episode metadata into AgentEpisodeDriver stages.
@@ -104,7 +112,8 @@ type AgentEpisodeDriver interface {
 
 // StepStore persists and queries re-entrant episode step checkpoints in factory.run_steps.
 type StepStore struct {
-	pool *pgxpool.Pool
+	pool       *pgxpool.Pool
+	classifier *secretclassifier.Classifier
 }
 
 // NewStepStore constructs a StepStore backed by a factory_role pgxpool.Pool.
@@ -112,7 +121,7 @@ func NewStepStore(pool *pgxpool.Pool) (*StepStore, error) {
 	if pool == nil {
 		return nil, errors.New("factory pool must not be nil")
 	}
-	return &StepStore{pool: pool}, nil
+	return &StepStore{pool: pool, classifier: secretclassifier.New()}, nil
 }
 
 // BeginStep records (runID, stepName) as 'running' in factory.run_steps.
@@ -161,12 +170,12 @@ func (s *StepStore) CompleteStep(ctx context.Context, runID, stepName string, ou
 	return rec, nil
 }
 
-// FailStep marks (runID, stepName) as 'failed' and stores errMsg in output_json.
+// FailStep marks (runID, stepName) as 'failed' and stores redacted errMsg in output_json.
 func (s *StepStore) FailStep(ctx context.Context, runID, stepName, errMsg string) (StepRecord, error) {
 	if err := validateStepKey(runID, stepName); err != nil {
 		return StepRecord{}, err
 	}
-	payload, err := json.Marshal(stepFailurePayload{Error: errMsg})
+	payload, err := encodeRedactedStepFailure(errMsg, s.classifier)
 	if err != nil {
 		return StepRecord{}, fmt.Errorf("marshal failure for step %s/%s: %w", runID, stepName, err)
 	}

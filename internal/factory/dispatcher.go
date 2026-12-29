@@ -780,6 +780,15 @@ func (s *Service) prepareDispatchInputs(
 	if err != nil {
 		return dispatchInputs{}, err
 	}
+	authorLogin := strings.TrimSpace(issue.Author.Login)
+	var authorPerm workflow.ActorPermission
+	if authorLogin != "" && !s.isTrustedApp(authorLogin) {
+		perm, permErr := s.gitForge.GetUserPermission(ctx, repo, authorLogin)
+		if permErr != nil {
+			return dispatchInputs{}, permErr
+		}
+		authorPerm = workflow.ActorPermission(perm)
+	}
 
 	taskID, claimEpoch, expectedSnap := taskIdentityForDispatch(repo.String(), issue.Number, existing)
 	estLane := config.LaneWriter
@@ -811,7 +820,7 @@ func (s *Service) prepareDispatchInputs(
 			ClaimEpoch:           claimEpoch,
 			RiskTier:             riskTier,
 			LaneEstimateUSD:      laneEst,
-			Issue:                workflow.GateIssue{Number: int(issue.Number), Title: issue.Title, Body: issue.Body, Labels: issue.Labels},
+			Issue:                workflow.GateIssue{Number: int(issue.Number), Title: issue.Title, Body: issue.Body, Labels: issue.Labels, AuthorLogin: authorLogin, AuthorPermission: authorPerm},
 			Blockers:             blockers,
 			ActiveClaims:         activeClaims,
 			LabelActors:          labelActors,

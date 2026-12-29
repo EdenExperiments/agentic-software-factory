@@ -82,7 +82,7 @@ func RenderPRBody(in PRBodyInput) string {
 func RenderVerdictSummaryMarkdown(verdict reviewengine.ReviewVerdict, roundCount int) string {
 	var b strings.Builder
 	writeVerdictDetails(&b, verdict, roundCount)
-	return strings.TrimSpace(b.String())
+	return redactBody(strings.TrimSpace(b.String()), nil)
 }
 
 // RenderCostBreakdownMarkdown renders Writer, Review, and Total USD spend and
@@ -413,7 +413,8 @@ func fallback(s, def string) string {
 }
 
 func sanitizeCell(s string) string {
-	cleaned := strings.ReplaceAll(s, "\r\n", " ")
+	cleaned := secretclassifier.NeutralizeEngineMarkers(s)
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", " ")
 	cleaned = strings.ReplaceAll(cleaned, "\n", " ")
 	cleaned = strings.ReplaceAll(cleaned, "|", "\\|")
 	return strings.TrimSpace(cleaned)

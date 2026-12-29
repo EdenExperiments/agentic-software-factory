@@ -242,6 +242,9 @@ type GateRequest struct {
 	SecretLiterals     []string               `json:"-"`
 	BaseConfigFiles    []string               `json:"base_config_files,omitempty"`
 	Clock              func() time.Time       `json:"-"`
+
+	Taint          workflow.TaintContext         `json:"taint,omitempty"`
+	TaintApprovals []workflow.PrivilegedApproval `json:"taint_approvals,omitempty"`
 }
 
 // GateReport aggregates all ordered step outcomes, structured metrics, escalations, and verdicts.
@@ -282,6 +285,66 @@ func (r GateReport) Err() error {
 		code = "gate_failed"
 	}
 	return workflow.NewWorkflowError(class, code, r.FailureMessage, nil)
+}
+
+// Redact scrubs secrets (both built-in rules and per-run literals) from all
+// human- and JSON-serialized text fields on r so verification receipts never leak credentials.
+func (r *GateReport) Redact(literals []string) {
+	if r == nil {
+		return
+	}
+	c := newGateClassifier(literals)
+	r.FailureMessage = c.Redact(r.FailureMessage)
+	for i := range r.Steps {
+		r.Steps[i].Message = c.Redact(r.Steps[i].Message)
+	}
+	for i := range r.Diff.Commits {
+		r.Diff.Commits[i].Subject = c.Redact(r.Diff.Commits[i].Subject)
+		r.Diff.Commits[i].Body = c.Redact(r.Diff.Commits[i].Body)
+		redactStringSlice(c, r.Diff.Commits[i].Trailers)
+		redactStringSlice(c, r.Diff.Commits[i].TestChangeReasons)
+	}
+	r.OwningPaths.PRBodyCallout = c.Redact(r.OwningPaths.PRBodyCallout)
+	r.RedToGreen.Diagnostics = c.Redact(r.RedToGreen.Diagnostics)
+	redactTestIntegrity(c, &r.TestIntegrity)
+	for i := range r.SAST.Findings {
+		r.SAST.Findings[i].Message = c.Redact(r.SAST.Findings[i].Message)
+	}
+	for i := range r.Suppressions {
+		r.Suppressions[i].LineText = c.Redact(r.Suppressions[i].LineText)
+	}
+	redactStringSlice(c, r.TestChangeCallouts)
+	redactStringSlice(c, r.OutOfScopeCallouts)
+}
+
+func newGateClassifier(literals []string) *secretclassifier.Classifier {
+	c := secretclassifier.New()
+	for i, lit := range literals {
+		if strings.TrimSpace(lit) != "" {
+			c.RegisterLiteral(fmt.Sprintf("gate_lit_%d", i), lit)
+		}
+	}
+	return c
+}
+
+func redactStringSlice(c *secretclassifier.Classifier, items []string) {
+	for i := range items {
+		items[i] = c.Redact(items[i])
+	}
+}
+
+func redactTestIntegrity(c *secretclassifier.Classifier, ti *TestIntegrityReport) {
+	redactStringSlice(c, ti.TestChangeReasons)
+	redactStringSlice(c, ti.TestChangeCallouts)
+	for i := range ti.DeletedAssertions {
+		ti.DeletedAssertions[i].Detail = c.Redact(ti.DeletedAssertions[i].Detail)
+	}
+	for i := range ti.AddedSkips {
+		ti.AddedSkips[i].Detail = c.Redact(ti.AddedSkips[i].Detail)
+	}
+	for i := range ti.ModifiedAssertionsOnFix {
+		ti.ModifiedAssertionsOnFix[i].Detail = c.Redact(ti.ModifiedAssertionsOnFix[i].Detail)
+	}
 }
 
 // BaseConfigMount describes a host-materialized base-SHA config file or directory

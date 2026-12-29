@@ -20,6 +20,7 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy/metering"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
 
 const (
@@ -106,6 +107,7 @@ type DirectCompletionClient struct {
 	leaseTTL           time.Duration
 	maxResponseBytes   int64
 	clock              core.Clock
+	classifier         *secretclassifier.Classifier
 	reqSeq             atomic.Uint64
 }
 
@@ -140,6 +142,15 @@ func NewDirectCompletionClient(cfg DirectCompletionConfig) (*DirectCompletionCli
 	if defaultMaxTok == 0 {
 		defaultMaxTok = defaultDirectMaxTokens
 	}
+	classifier := secretclassifier.New()
+	for _, up := range upstreams {
+		if len(up.cred) > 0 {
+			classifier.RegisterLiteral("direct_provider_key_"+string(up.providerName), up.cred)
+		}
+		if tok := up.tokenSource.Token(); len(tok) > 0 {
+			classifier.RegisterLiteral("direct_oauth_"+string(up.providerName), tok)
+		}
+	}
 
 	return &DirectCompletionClient{
 		providers:          upstreams,
@@ -159,6 +170,7 @@ func NewDirectCompletionClient(cfg DirectCompletionConfig) (*DirectCompletionCli
 		leaseTTL:           cfg.LeaseTTL,
 		maxResponseBytes:   defaultInt64(cfg.MaxResponseBytes, defaultMaxResponseBodyBytes),
 		clock:              clk,
+		classifier:         classifier,
 	}, nil
 }
 
@@ -304,7 +316,7 @@ func (c *DirectCompletionClient) CompleteJSON(ctx context.Context, req core.LLMC
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody := readBoundedErrorBody(resp.Body)
+		errBody := c.redact(readBoundedErrorBody(resp.Body))
 		c.releaseHoldOnFailure(ctx, hold)
 		return core.LLMCompletionResponse{}, &DirectHTTPError{StatusCode: resp.StatusCode, Body: errBody}
 	}
@@ -324,9 +336,26 @@ func (c *DirectCompletionClient) handleDoFailure(ctx context.Context, hold direc
 	c.releaseHoldOnFailure(ctx, hold)
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && errors.Is(urlErr.Err, ErrRedirectDisallowed) {
-		return fmt.Errorf("execute completion request: %w", urlErr.Err)
+		return fmt.Errorf("execute completion request: %w", ErrRedirectDisallowed)
 	}
-	return fmt.Errorf("execute completion request: %w", err)
+	redacted := c.redact(err.Error())
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("execute completion request: %s: %w", redacted, context.DeadlineExceeded)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("execute completion request: %s: %w", redacted, context.Canceled)
+	}
+	return fmt.Errorf("execute completion request: %s", redacted)
+}
+
+func (c *DirectCompletionClient) redact(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	if c != nil && c.classifier != nil {
+		return c.classifier.Redact(raw)
+	}
+	return secretclassifier.New().Redact(raw)
 }
 
 func validateCompletionRequest(ctx context.Context, req core.LLMCompletionRequest) (json.RawMessage, error) {
@@ -381,7 +410,7 @@ func validateJSONSchema(raw json.RawMessage) (json.RawMessage, error) {
 // RotateProviderToken atomically swaps the active OAuth/subscription bearer token
 // for an oauth_rotating provider without data races.
 func (c *DirectCompletionClient) RotateProviderToken(provider metering.Provider, newToken string) error {
-	return rotateProviderInMap(c.providers, provider, newToken, nil)
+	return rotateProviderInMap(c.providers, provider, newToken, c.classifier)
 }
 
 func (c *DirectCompletionClient) resolveModel(rawAlias string) (resolvedModel, error) {

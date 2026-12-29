@@ -396,11 +396,11 @@ func writeScopeAndTestCallouts(b *strings.Builder, g gate.GateReport) {
 	if len(g.OutOfScopeCallouts) > 0 {
 		b.WriteString("\n> [!WARNING]\n> **Out-of-Scope `owning_paths` Callouts:**\n")
 		for _, c := range g.OutOfScopeCallouts {
-			fmt.Fprintf(b, "> - %s\n", strings.TrimSpace(c))
+			fmt.Fprintf(b, "> - %s\n", secretclassifier.NeutralizeEngineMarkers(strings.TrimSpace(c)))
 		}
 	} else if len(g.OwningPaths.UnlockedOutOfScopeFiles) > 0 {
 		fmt.Fprintf(b, "\n> [!WARNING]\n> **Out-of-Scope `owning_paths`:** %s\n",
-			strings.Join(g.OwningPaths.UnlockedOutOfScopeFiles, ", "))
+			secretclassifier.NeutralizeEngineMarkers(strings.Join(g.OwningPaths.UnlockedOutOfScopeFiles, ", ")))
 	}
 
 	reasons := collectTestChangeCallouts(g)
@@ -493,7 +493,8 @@ func fallbackVal(s, def string) string {
 }
 
 func sanitizeTableCell(s string) string {
-	cleaned := strings.ReplaceAll(s, "\r\n", " ")
+	cleaned := secretclassifier.NeutralizeEngineMarkers(s)
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", " ")
 	cleaned = strings.ReplaceAll(cleaned, "\n", " ")
 	cleaned = strings.ReplaceAll(cleaned, "|", "\\|")
 	return strings.TrimSpace(cleaned)

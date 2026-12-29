@@ -32,6 +32,7 @@ const (
 	WatchdogReasonIdenticalCheckFailures WatchdogReason = "identical_check_failures"
 	WatchdogReasonZeroEditTokenBurn      WatchdogReason = WatchdogReason(zeroEditPrefix + "token_burn")
 	WatchdogReasonZeroEditCostBurn       WatchdogReason = WatchdogReason(zeroEditPrefix + "cost_burn")
+	WatchdogReasonThreatDetected         WatchdogReason = "behavioral_threat_detected"
 )
 
 // WatchdogAction specifies the deterministic host escalation action after a trip.
@@ -41,6 +42,7 @@ const (
 	WatchdogActionNone            WatchdogAction = "none"
 	WatchdogActionEscalateModel   WatchdogAction = "escalate_model"
 	WatchdogActionNeedsHumanInput WatchdogAction = "needs_human_input"
+	WatchdogActionTerminatePolicy WatchdogAction = "terminate_policy"
 )
 
 // WatchdogCancelFunc aborts an in-flight agent run when TrajectoryWatchdog trips.
@@ -63,6 +65,7 @@ type WatchdogDecision struct {
 	Triggered         bool           `json:"triggered"`
 	Reason            WatchdogReason `json:"reason,omitempty"`
 	Action            WatchdogAction `json:"action"`
+	Threat            *ThreatMatch   `json:"threat,omitempty"`
 	CheckHash         string         `json:"check_hash,omitempty"`
 	CheckFailureCount int            `json:"check_failure_count,omitempty"`
 	UncachedTokens    int64          `json:"uncached_tokens,omitempty"`
@@ -205,6 +208,9 @@ func (w *TrajectoryWatchdog) Decision() WatchdogDecision {
 }
 
 func (w *TrajectoryWatchdog) applyEventLocked(ev StreamEvent) (WatchdogDecision, bool) {
+	if match, hit := EvaluateStreamThreat(ev); hit {
+		return w.buildThreatTripDecisionLocked(match), true
+	}
 	switch ev.Type {
 	case StreamEventFileEdit:
 		w.fileEditCount++
@@ -324,6 +330,27 @@ func (w *TrajectoryWatchdog) buildTripDecisionLocked(reason WatchdogReason, chec
 	return dec
 }
 
+func (w *TrajectoryWatchdog) buildThreatTripDecisionLocked(match ThreatMatch) WatchdogDecision {
+	uncachedRatio, costRatio := w.currentRatiosLocked()
+	threatCopy := match
+	dec := WatchdogDecision{
+		Triggered:       true,
+		Reason:          WatchdogReasonThreatDetected,
+		Action:          WatchdogActionTerminatePolicy,
+		Threat:          &threatCopy,
+		UncachedTokens:  w.uncachedTokens,
+		CacheReadTokens: w.cacheReadTokens,
+		UncachedRatio:   uncachedRatio,
+		CostUSD:         w.totalCostUSD,
+		CostRatio:       costRatio,
+		TurnCount:       w.turnCount,
+		FileEditCount:   w.fileEditCount,
+		EventsObserved:  w.eventsObserved,
+	}
+	dec.Summary = formatWatchdogSummary(w.opts.RunID, dec, w.opts.MaxTokensPerRun, w.opts.MaxCostUSD, w.maxZeroEditRatio)
+	return dec
+}
+
 func resolveWatchdogAction(cfg config.TrajectoryWatchdogConfig, alreadyEscalated bool, currentTier string) WatchdogAction {
 	tier := strings.ToLower(strings.TrimSpace(currentTier))
 	if cfg.EscalateModelOnce && !alreadyEscalated && tier != "frontier" {
@@ -338,6 +365,14 @@ func formatWatchdogSummary(runID string, dec WatchdogDecision, maxTokens int64, 
 		target = "run"
 	}
 	switch dec.Reason {
+	case WatchdogReasonThreatDetected:
+		if dec.Threat != nil {
+			return fmt.Sprintf(
+				"aborted %s on behavioral threat %s (%s): %s; action=%s",
+				target, dec.Threat.RuleID, dec.Threat.Category, dec.Threat.Description, dec.Action,
+			)
+		}
+		return fmt.Sprintf("aborted %s on behavioral threat; action=%s", target, dec.Action)
 	case WatchdogReasonIdenticalCheckFailures:
 		return fmt.Sprintf(
 			"aborted %s after %d identical failing factory-check runs (hash=%s); action=%s",

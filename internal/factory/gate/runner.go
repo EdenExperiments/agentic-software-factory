@@ -35,21 +35,24 @@ func (p *Pipeline) Run(ctx context.Context, req GateRequest) (GateReport, error)
 	diff, err := InspectDiff(ctx, req.RepoDir, req.BaseSHA, req.HeadSHA)
 	if err != nil {
 		if wfErr, ok := terminalPolicyWorkflowError(err); ok {
-			return failReportWithStep(&report, StepOutcome{
+			out := failReportWithStep(&report, StepOutcome{
 				Step:    1,
 				Name:    "diff_policy",
 				Status:  StepFailed,
 				Verdict: VerdictTerminalPolicy,
 				Code:    wfErr.Code,
 				Message: wfErr.Message,
-			}, nowFn().Sub(start)), nil
+			}, nowFn().Sub(start))
+			out.Redact(req.SecretLiterals)
+			return out, nil
 		}
 		return report, err
 	}
 	report.Diff = diff
 
 	if done, out := p.runPolicySteps(ctx, req, diff, &report, nowFn); done {
-		report.Duration = nowFn().Sub(start)
+		out.Duration = nowFn().Sub(start)
+		out.Redact(req.SecretLiterals)
 		return out, nil
 	}
 
@@ -62,18 +65,21 @@ func (p *Pipeline) Run(ctx context.Context, req GateRequest) (GateReport, error)
 	if done, out, runErr := p.runExecutionSteps(ctx, req, report.Diff, pack, &report, nowFn); runErr != nil {
 		return report, runErr
 	} else if done {
-		report.Duration = nowFn().Sub(start)
+		out.Duration = nowFn().Sub(start)
+		out.Redact(req.SecretLiterals)
 		return out, nil
 	}
 
 	if done, out := runPrePushSecretScan(req, report.Diff, &report, nowFn); done {
-		report.Duration = nowFn().Sub(start)
+		out.Duration = nowFn().Sub(start)
+		out.Redact(req.SecretLiterals)
 		return out, nil
 	}
 
 	report.Passed = true
 	report.Verdict = VerdictPassed
 	report.Duration = nowFn().Sub(start)
+	report.Redact(req.SecretLiterals)
 	return report, nil
 }
 
