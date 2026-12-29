@@ -10,16 +10,12 @@ import (
 )
 
 const (
-	// DefaultHostGatewayHost is the default container-facing host gateway hostname.
-	DefaultHostGatewayHost = "host.docker.internal"
-	// DefaultHostGatewayWriterListenAddr is the default loopback bind address for writer proxy in host-gateway mode.
-	DefaultHostGatewayWriterListenAddr = "127.0.0.1:18080"
-	// DefaultHostGatewayUntrustedListenAddr is the default loopback bind address for untrusted proxy in host-gateway mode.
+	DefaultHostGatewayHost                = "host.docker.internal"
+	DefaultHostGatewayWriterListenAddr    = "127.0.0.1:18080"
 	DefaultHostGatewayUntrustedListenAddr = "127.0.0.1:18082"
 )
 
-// ResolveProxyTransport validates llm_proxy transport_mode, listen addresses, and
-// host_gateway_host, returning resolved listen addresses and sandbox-facing URLs.
+// ResolveProxyTransport validates llm_proxy transport_mode, listen addresses, and host_gateway_host.
 func ResolveProxyTransport(cfg config.LLMProxyConfig) (wListen, uListen, wURL, uURL string, err error) {
 	mode := cfg.EffectiveTransportMode()
 	if !mode.IsValid() {

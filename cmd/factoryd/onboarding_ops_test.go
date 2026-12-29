@@ -37,11 +37,15 @@ func TestCLI_InitAndConfigValidate(t *testing.T) {
 	if cli.Run(context.Background(), []string{"init", "--config", cfgP}) == 0 {
 		t.Fatal("init without --force must refuse overwrite")
 	}
+	_ = os.Chmod(envP, 0o644)
 	cli.Stdin = strings.NewReader("macorg/app\ncontainerized_host_gateway\n")
-	if cli.Run(context.Background(), []string{"init", "--config", cfgP, "--repo-config", repoP, "--interactive", "--force", "--json"}) != 0 ||
+	if cli.Run(context.Background(), []string{"init", "--config", cfgP, "--repo-config", repoP, "--env-file", envP, "--interactive", "--force", "--json"}) != 0 ||
 		cli.Run(context.Background(), []string{"config", "validate", "--config", cfgP, "--repo-config", repoP, "--json"}) != 0 ||
 		cli.Run(context.Background(), []string{"config", "validate", "--config", filepath.Join("..", "..", "deploy", "factoryd.smoke.yaml")}) != 0 {
 		t.Fatalf("interactive init / config validate failed: %s", errBuf.String())
+	}
+	if fi, err := os.Stat(envP); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("init --force must tighten 0644 env file to 0600, got perm=%o err=%v", fi.Mode().Perm(), err)
 	}
 	badRepo, badDaemon := filepath.Join(dir, "bad.yml"), filepath.Join(dir, "bad-d.yaml")
 	_ = os.WriteFile(badRepo, []byte("version: 1\nsandbox:\n  image: \"ghcr.io/evil/img@sha256:"+strings.Repeat("a", 64)+"\"\n"), 0o600)
@@ -61,6 +65,10 @@ func (stubFactoryMetrics) ReadFactoryMetrics(context.Context) (core.FactoryMetri
 
 func TestCLI_OpsSubcommandsAndZeroRedirect(t *testing.T) {
 	const bearer = "test-ops-bearer-cred-37a"
+	smokeCfg := filepath.Join("..", "..", "deploy", "factoryd.smoke.yaml")
+	if u, _, err := (CLI{Getenv: func(string) string { return "" }}).resolveOpsTarget(opsCLIOptions{cfgPath: smokeCfg}); err != nil || u != "http://127.0.0.1:8080" || dialableOpsURL("[::]:8080") != "http://[::1]:8080" || dialableOpsURL(":9090") != "http://127.0.0.1:9090" {
+		t.Fatalf("wildcard ops listen_addr normalization failed: smoke=%q err=%v", u, err)
+	}
 	opsState, _ := ops.NewMemoryOpsStateStore(ops.OpsStateConfig{InitialState: core.DaemonStateRunning})
 	srv, _ := ops.NewServer(ops.ServerConfig{ListenAddr: "127.0.0.1:8080", BearerToken: bearer, OpsState: opsState, FactoryMetrics: stubFactoryMetrics{}})
 	ts := httptest.NewServer(srv.Handler())

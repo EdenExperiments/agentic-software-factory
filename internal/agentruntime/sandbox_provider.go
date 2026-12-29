@@ -14,9 +14,7 @@ const (
 	SandboxProviderDocker SandboxProviderType = "docker"
 )
 
-// SandboxProvider decouples sandbox lifecycle management from concrete local
-// Docker execution so native, macOS/Compose host-gateway, and future remote
-// sandbox backends share one internal seam.
+// SandboxProvider decouples sandbox lifecycle management from local Docker execution.
 type SandboxProvider interface {
 	ProviderType() SandboxProviderType
 	InspectHostCapabilities(ctx context.Context) (DockerHostInfo, error)

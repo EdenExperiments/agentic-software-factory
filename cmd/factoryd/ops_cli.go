@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -97,10 +98,7 @@ func (c CLI) resolveOpsTarget(o opsCLIOptions) (string, string, error) {
 		if cfgErr != nil {
 			return "", "", cfgErr
 		}
-		if strings.TrimSpace(cfg.Ops.ListenAddr) != "" {
-			cfgURL = ensureHTTPURL(cfg.Ops.ListenAddr, "127.0.0.1:8080")
-		}
-		envKey = firstNonEmpty(cfg.Ops.BearerTokenEnv, envKey)
+		cfgURL, envKey = dialableOpsURL(cfg.Ops.ListenAddr), firstNonEmpty(cfg.Ops.BearerTokenEnv, envKey)
 	}
 	baseURL := firstNonEmpty(o.opsURL, getenv("FACTORYD_OPS_URL"), cfgURL, defaultOpsURL)
 	u, err := url.Parse(baseURL)
@@ -108,6 +106,22 @@ func (c CLI) resolveOpsTarget(o opsCLIOptions) (string, string, error) {
 		return "", "", fmt.Errorf("invalid ops URL %q", baseURL)
 	}
 	return strings.TrimRight(u.String(), "/"), firstNonEmpty(o.authCred, getenv(envKey)), nil
+}
+
+func dialableOpsURL(listenAddr string) string {
+	raw := strings.TrimSpace(listenAddr)
+	if raw == "" {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(raw); err == nil {
+		switch strings.Trim(strings.TrimSpace(host), "[]") {
+		case "", "0.0.0.0":
+			raw = net.JoinHostPort("127.0.0.1", port)
+		case "::":
+			raw = net.JoinHostPort("::1", port)
+		}
+	}
+	return ensureHTTPURL(raw, "127.0.0.1:8080")
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -164,12 +178,12 @@ func (c CLI) runOpsStatus(ctx context.Context, client *http.Client, cmd, baseURL
 	if rc := c.doOpsJSON(ctx, client, cmd, http.MethodGet, baseURL+"/api/ops/status", bearer, nil, &st, jsonOut); rc != 0 {
 		return rc
 	}
-	if jsonOut && tasksWrap {
-		_ = writeIndentedJSON(c.Stdout, map[string]any{"state": st.State, "factory": st.Factory, "tasks": []opsTaskItem{}})
-		return 0
-	}
 	if jsonOut {
-		_ = writeIndentedJSON(c.Stdout, st)
+		var payload any = st
+		if tasksWrap {
+			payload = map[string]any{"state": st.State, "factory": st.Factory, "tasks": []opsTaskItem{}}
+		}
+		_ = writeIndentedJSON(c.Stdout, payload)
 		return 0
 	}
 	_, _ = fmt.Fprintf(c.Stdout, "State: %s (trace_id=%s)\n", st.State, st.TraceID)

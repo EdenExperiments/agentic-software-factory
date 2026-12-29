@@ -114,8 +114,13 @@ func writeInitArtifacts(o initFlags, owner, name string, mode config.LLMProxyTra
 
 func writeStarterFile(path, content string, force bool) error {
 	clean := filepath.Clean(strings.TrimSpace(path))
-	if info, err := os.Lstat(clean); err == nil && (info.Mode()&os.ModeSymlink != 0 || info.IsDir() || !force) {
-		return fmt.Errorf("refusing to overwrite %q (symlink/dir or pass --force)", clean)
+	if info, err := os.Lstat(clean); err == nil {
+		if !info.Mode().IsRegular() || !force {
+			return fmt.Errorf("refusing to overwrite %q (non-regular or pass --force)", clean)
+		}
+		if err := os.Chmod(clean, 0o600); err != nil {
+			return err
+		}
 	}
 	if dir := filepath.Dir(clean); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
