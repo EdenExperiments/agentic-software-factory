@@ -23,7 +23,9 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/acp"
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/cache"
+	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/cli"
 	agentfake "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/fake"
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/opencode"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable"
@@ -184,7 +186,7 @@ func runDryRunDaemon(
 		Backend:      backend,
 		GitForge:     ff,
 		WorkTracker:  ff,
-		Agent:        ag,
+		Adapters:     buildDryRunAdapterRegistry(ag),
 		Budget:       budget,
 		OpsState:     opsState,
 		Artifacts:    artifacts,
@@ -667,7 +669,7 @@ func initLiveFactoryStack(
 		Backend:           backend,
 		GitForge:          ghClient,
 		WorkTracker:       ghClient,
-		Agent:             rtDeps.ocAdapter,
+		Adapters:          rtDeps.adapters,
 		Budget:            opsDeps.budget,
 		OpsState:          opsDeps.opsState,
 		Artifacts:         artifacts,
@@ -923,7 +925,7 @@ type liveRuntimeDeps struct {
 	dockerRunner *agentruntime.DockerRunner
 	cacheMgr     *cache.GoCacheManager
 	autoFixExec  agentruntime.ScratchCommandExecutor
-	ocAdapter    *opencode.OpenCodeAdapter
+	adapters     map[config.AdapterType]agentruntime.AgentExecutionPort
 }
 
 func initLiveRuntimeDeps(
@@ -977,20 +979,41 @@ func initLiveRuntimeDeps(
 		autoFixExec = af
 	}
 
-	ocAdapter, err := opencode.NewAdapter(opencode.AdapterConfig{
-		Launcher:     dockerRunner,
-		UsageReader:  &registryUsageReader{registry: tokenReg},
-		DefaultImage: defaultImage,
-	})
+	adapters, err := buildLiveAdapterRegistry(dockerRunner, &registryUsageReader{registry: tokenReg}, defaultImage)
 	if err != nil {
-		return nil, fmt.Errorf("init opencode adapter: %w", err)
+		return nil, err
 	}
 	return &liveRuntimeDeps{
 		dockerRunner: dockerRunner,
 		cacheMgr:     cacheMgr,
 		autoFixExec:  autoFixExec,
-		ocAdapter:    ocAdapter,
+		adapters:     adapters,
 	}, nil
+}
+
+func buildLiveAdapterRegistry(dockerRunner *agentruntime.DockerRunner, usageReader agentruntime.AuthoritativeUsageReader, defaultImage string) (map[config.AdapterType]agentruntime.AgentExecutionPort, error) {
+	ocAdapter, err1 := opencode.NewAdapter(opencode.AdapterConfig{Launcher: dockerRunner, UsageReader: usageReader, DefaultImage: defaultImage})
+	stdioLauncher, err2 := agentruntime.NewDockerStdioLauncher(dockerRunner)
+	if err := errors.Join(err1, err2); err != nil {
+		return nil, fmt.Errorf("init adapter runtime: %w", err)
+	}
+	opts := agentruntime.StdioAdapterOptions{Launcher: stdioLauncher, UsageReader: usageReader, DefaultImage: defaultImage}
+	acpAdp, err3 := acp.NewAdapter(opts)
+	claudeAdp, err4 := cli.NewClaudeCodeAdapter(opts)
+	codexAdp, err5 := cli.NewCodexAdapter(opts)
+	if err := errors.Join(err3, err4, err5); err != nil {
+		return nil, fmt.Errorf("init stdio adapters: %w", err)
+	}
+	return map[config.AdapterType]agentruntime.AgentExecutionPort{
+		config.AdapterOpenCode: ocAdapter, config.AdapterACP: acpAdp,
+		config.AdapterClaudeCode: claudeAdp, config.AdapterCodex: codexAdp,
+	}, nil
+}
+
+func buildDryRunAdapterRegistry(ag agentruntime.AgentExecutionPort) map[config.AdapterType]agentruntime.AgentExecutionPort {
+	return map[config.AdapterType]agentruntime.AgentExecutionPort{
+		config.AdapterOpenCode: ag, config.AdapterACP: ag, config.AdapterClaudeCode: ag, config.AdapterCodex: ag,
+	}
 }
 
 func initAndRegisterRetentionGC(

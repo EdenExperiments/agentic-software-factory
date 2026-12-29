@@ -62,6 +62,7 @@ type ServiceConfig struct {
 	GitForge          forge.GitForgePort
 	WorkTracker       forge.WorkTrackerPort
 	Agent             agentruntime.AgentExecutionPort
+	Adapters          map[config.AdapterType]agentruntime.AgentExecutionPort
 	Budget            core.BudgetPort
 	OpsState          core.OpsStatePort
 	Artifacts         core.ArtifactStorePort
@@ -101,7 +102,7 @@ type Service struct {
 	backend          Backend
 	gitForge         forge.GitForgePort
 	workTracker      forge.WorkTrackerPort
-	agent            agentruntime.AgentExecutionPort
+	adapters         *agentruntime.AdapterRegistry
 	budget           core.BudgetPort
 	opsState         core.OpsStatePort
 	artifacts        core.ArtifactStorePort
@@ -162,6 +163,10 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 
 	defaultRepo := resolveServiceDefaultRepoConfig(cfg.DefaultRepoConfig)
+	adapters, err := resolveServiceAdapters(cfg, defaultRepo)
+	if err != nil {
+		return nil, err
+	}
 	pusher := resolveServiceGitPusher(cfg)
 	botLogin := resolveServiceBotLogin(cfg.BotLogin)
 	prePushReviewer, err := resolveServicePrePushReviewer(cfg)
@@ -175,7 +180,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		backend:          cfg.Backend,
 		gitForge:         cfg.GitForge,
 		workTracker:      cfg.WorkTracker,
-		agent:            cfg.Agent,
+		adapters:         adapters,
 		budget:           cfg.Budget,
 		opsState:         cfg.OpsState,
 		artifacts:        artifacts,
@@ -265,6 +270,25 @@ func resolveServicePrePushReviewer(cfg ServiceConfig) (*factoryreview.Coordinato
 	return reviewer, nil
 }
 
+func resolveServiceAdapters(cfg ServiceConfig, defaultRepo config.RepoConfig) (*agentruntime.AdapterRegistry, error) {
+	if len(cfg.Adapters) > 0 {
+		return agentruntime.NewAdapterRegistry(cfg.Adapters)
+	}
+	def := defaultRepo.Execution.DefaultAdapter
+	if strings.TrimSpace(string(def)) == "" {
+		def = config.AdapterOpenCode
+	}
+	return agentruntime.NewAdapterRegistry(map[config.AdapterType]agentruntime.AgentExecutionPort{def: cfg.Agent})
+}
+
+// ResolveAdapterForLane resolves the configured AgentExecutionPort for lane from repoCfg, failing closed if unregistered.
+func (s *Service) ResolveAdapterForLane(repoCfg config.RepoConfig, lane config.Lane) (config.AdapterType, agentruntime.AgentExecutionPort, error) {
+	if s == nil || s.adapters == nil {
+		return "", nil, workflow.NewWorkflowError(workflow.ErrorClassTerminalPolicy, "adapter_not_registered", "adapter registry not initialized", agentruntime.ErrAdapterNotRegistered)
+	}
+	return s.adapters.ResolveForLane(repoCfg.Execution, lane)
+}
+
 func validateRequiredServiceDeps(cfg ServiceConfig) error {
 	switch {
 	case cfg.Backend == nil:
@@ -273,8 +297,8 @@ func validateRequiredServiceDeps(cfg ServiceConfig) error {
 		return errors.New("factory service: GitForge is required")
 	case cfg.WorkTracker == nil:
 		return errors.New("factory service: WorkTracker is required")
-	case cfg.Agent == nil:
-		return errors.New("factory service: AgentExecutionPort is required")
+	case cfg.Agent == nil && len(cfg.Adapters) == 0:
+		return errors.New("factory service: AgentExecutionPort or Adapters registry is required")
 	case cfg.Budget == nil:
 		return errors.New("factory service: BudgetPort is required")
 	case cfg.OpsState == nil:

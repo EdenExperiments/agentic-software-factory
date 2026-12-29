@@ -677,7 +677,7 @@ func (s *Service) cancelInFlightRun(ctx context.Context, repo forge.RepoID, task
 	}
 	var cancelErr error
 	if runID != "" {
-		cancelErr = s.agent.Cancel(ctx, runID)
+		cancelErr = s.adapters.CancelRun(ctx, runID)
 	}
 	if runID == "" || errors.Is(cancelErr, agentruntime.ErrRunNotFound) {
 		trDone, err := workflow.Transition(task.Status, workflow.EventContainerStopped, workflow.TransitionContext{

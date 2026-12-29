@@ -671,3 +671,45 @@ func TestWiringSmoke_OpsServerHostOriginAuthAndPauseStatus(t *testing.T) {
 		t.Fatalf("expected wired Factory, Review, and Budget metrics in status response: %+v", status)
 	}
 }
+
+func TestWiringSmoke_PerLaneAdapterRegistryAndCrossVendorRouting(t *testing.T) {
+	t.Parallel()
+	cfg := testDaemonConfig(t)
+	dirs, _ := prepareLiveDataDirs(cfg.DataDir)
+	_, dockerRunner, _ := newSmokeRiverDeps(t, cfg, dirs)
+	img := "ghcr.io/your-org/factory-sandbox-go@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	adapters, err := buildLiveAdapterRegistry(dockerRunner, nil, img)
+	if err != nil {
+		t.Fatalf("buildLiveAdapterRegistry: %v", err)
+	}
+	for _, want := range []struct {
+		typ      config.AdapterType
+		reattach bool
+	}{{config.AdapterOpenCode, true}, {config.AdapterACP, false}, {config.AdapterClaudeCode, false}, {config.AdapterCodex, false}} {
+		if a := adapters[want.typ]; a == nil || !a.Capabilities().SupportsStreaming || !a.Capabilities().SupportsROPolicy || a.Capabilities().SupportsReattach != want.reattach {
+			t.Fatalf("adapter %q missing or bad capabilities", want.typ)
+		}
+	}
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	opsState, budget, _, _ := initDryRunOpsStores(cfg, logger, secretclassifier.New())
+	ff := initDryRunForge(cfg.EnrolledRepos)
+	svc, err := factory.NewService(factory.ServiceConfig{
+		DaemonConfig: cfg, Backend: factory.NewMemoryBackend(factory.MemoryBackendConfig{}), GitForge: ff, WorkTracker: ff,
+		Adapters: adapters, Budget: budget, OpsState: opsState, DockerRunner: dockerRunner, DataDir: dirs.root, Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("factory.NewService: %v", err)
+	}
+	rc := config.DefaultRepoConfig()
+	wTO := rc.Execution.Lanes[config.LaneWriter].Timeout
+	for lane, at := range map[config.Lane]config.AdapterType{config.LaneWriter: config.AdapterClaudeCode, config.LaneReviewer: config.AdapterCodex, config.LanePRReview: config.AdapterACP} {
+		rc.Execution.Lanes[lane] = config.LaneExecutionConfig{Adapter: at, Model: "standard", Timeout: wTO}
+		if typ, p, err := svc.ResolveAdapterForLane(rc, lane); err != nil || typ != at || p != adapters[at] {
+			t.Fatalf("lane %s = (%q, %v, %v)", lane, typ, p, err)
+		}
+	}
+	rc.Execution.Lanes[config.LaneRebase] = config.LaneExecutionConfig{Adapter: config.AdapterAntigravity, Model: "fast", Timeout: wTO}
+	if _, _, err := svc.ResolveAdapterForLane(rc, config.LaneRebase); !errors.Is(err, agentruntime.ErrAdapterNotRegistered) {
+		t.Fatalf("expected ErrAdapterNotRegistered, got %v", err)
+	}
+}

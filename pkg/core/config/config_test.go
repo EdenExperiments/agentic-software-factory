@@ -148,7 +148,7 @@ func TestLaneAndAdapterRegistries(t *testing.T) {
 		t.Error("expected unknown lane to be invalid")
 	}
 
-	validAdapters := []AdapterType{AdapterOpenCode, AdapterACP, AdapterAntigravity, AdapterLLMDirect}
+	validAdapters := []AdapterType{AdapterOpenCode, AdapterACP, AdapterClaudeCode, AdapterCodex, AdapterAntigravity, AdapterLLMDirect}
 	for _, a := range validAdapters {
 		if !IsValidAdapterType(a) {
 			t.Errorf("expected adapter %q to be valid", a)
