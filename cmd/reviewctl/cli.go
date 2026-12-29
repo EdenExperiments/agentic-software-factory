@@ -23,6 +23,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runTemplateCmd(rest, stdout, stderr)
 	case "eval":
 		return runEvalCmd(rest, stdout, stderr)
+	case "verify":
+		return runVerifyCmd(rest, stdout, stderr)
 	case "version", "-v", "--version":
 		_, _ = fmt.Fprintf(stdout, "reviewctl %s\n", reviewctlVersion)
 		return 0
@@ -37,13 +39,14 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprint(w, `reviewctl — zero-DB stateless review & golden eval CLI
+	_, _ = fmt.Fprint(w, `reviewctl — zero-DB stateless review, offline verify & golden eval CLI
 
 Usage:
   reviewctl <command> [flags]
 
 Commands:
   review         Review a local git range or diff without Postgres/River
+  verify         Verify a DSSE + in-toto Statement v1 evidence receipt offline
   template       Print the safe workflow_run GitHub Actions reference template
   init-workflow  Alias for template
   eval           Run golden evaluation suite (--writer, --adapter fake|live)

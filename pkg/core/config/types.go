@@ -219,6 +219,7 @@ type DaemonConfig struct {
 	Postgres      PostgresConfig       `yaml:"postgres"`
 	GitHub        GitHubConfig         `yaml:"github"`
 	Ops           OpsConfig            `yaml:"ops"`
+	Evidence      EvidenceConfig       `yaml:"evidence"`
 	LLMProxy      LLMProxyConfig       `yaml:"llm_proxy"`
 	RegistryProxy RegistryProxyConfig  `yaml:"registry_proxy"`
 	Models        ModelsConfig         `yaml:"models"`
@@ -229,6 +230,11 @@ type DaemonConfig struct {
 	Notifications NotificationsConfig  `yaml:"notifications"`
 	EnrolledRepos []EnrolledRepoConfig `yaml:"enrolled_repos"`
 	Extensions    map[string]any       `yaml:"-" json:"-"`
+}
+
+// EvidenceConfig configures host Ed25519 signing for DSSE + in-toto Statement v1 receipts (ADR-0009).
+type EvidenceConfig struct {
+	SigningKeyPath string `yaml:"signing_key_path"`
 }
 
 // PostgresConfig holds environment variable names for the 4 Postgres roles.

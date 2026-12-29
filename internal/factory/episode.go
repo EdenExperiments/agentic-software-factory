@@ -31,6 +31,7 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/pkg/agentspecs"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
+	"github.com/EdenExperiments/agentic-software-factory/pkg/core/evidence"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/reviewengine"
 )
@@ -131,6 +132,9 @@ type episodeArtifactPayload struct {
 	PristineDir     string            `json:"pristine_dir,omitempty"`
 	PromptHash      string            `json:"prompt_hash,omitempty"`
 	AddedTests      []string          `json:"added_tests,omitempty"`
+
+	BundleDigest string                 `json:"bundle_digest,omitempty"`
+	SkillDigests []evidence.SkillDigest `json:"skill_digests,omitempty"`
 }
 
 type watchdogSnapshot struct {
@@ -162,6 +166,8 @@ type episodeWorkspaceMeta struct {
 	GoModCacheDir  string `json:"go_mod_cache_dir,omitempty"`
 	GoCacheSeedDir string `json:"go_cache_seed_dir,omitempty"`
 	GoCacheDir     string `json:"go_cache_dir,omitempty"`
+
+	SkillDigests []evidence.SkillDigest `json:"skill_digests,omitempty"`
 }
 
 type episodeRunSecretRegistrar interface {
@@ -1135,6 +1141,7 @@ func (d *episodeDriver) PrepareWorkspace(ctx context.Context, req durable.Episod
 		d.st.releaseCacheLease()
 		return durable.WorkspaceHandle{}, err
 	}
+	skillDigests := computeRepoSkillDigestsViaOpenRoot(pristineDir, rendered.IncludedSkills)
 
 	metaBytes, err := json.Marshal(episodeWorkspaceMeta{
 		BaseSHA:        baseSHA,
@@ -1145,6 +1152,7 @@ func (d *episodeDriver) PrepareWorkspace(ctx context.Context, req durable.Episod
 		StaticPref:     rendered.StaticPrefix,
 		PromptHash:     rendered.PromptHash,
 		CacheKey:       rendered.CacheKey,
+		SkillDigests:   skillDigests,
 		GoModCacheDir:  goModCacheDir,
 		GoCacheSeedDir: goCacheSeedDir,
 		GoCacheDir:     goCacheDir,
@@ -1728,6 +1736,13 @@ func (d *episodeDriver) CollectBundleAndArchive(
 	if earlyAbort != nil {
 		return marshalArtifactResult(wsMeta.OutputDir, headSHA, *earlyAbort)
 	}
+	bundleDigest := evidence.ComputeSHA256Hex(nil)
+	if ingested && bundlePath != "" {
+		bundleDigest, err = computeFileSHA256ViaOpenRoot(bundlePath)
+		if err != nil {
+			return durable.EpisodeArtifactResult{}, workflow.NewWorkflowError(workflow.ErrorClassTransientInfra, "bundle_digest_failed", "failed to hash git bundle", err)
+		}
+	}
 
 	gateReport, err := d.runGateAndPersist(ctx, req, wsMeta, compMeta, nextHeadSHA)
 	if err != nil {
@@ -1736,6 +1751,8 @@ func (d *episodeDriver) CollectBundleAndArchive(
 
 	return marshalArtifactResult(wsMeta.OutputDir, nextHeadSHA, episodeArtifactPayload{
 		BundleIngested: ingested,
+		BundleDigest:   bundleDigest,
+		SkillDigests:   wsMeta.SkillDigests,
 		GateReport:     gateReport,
 		Usage:          compMeta.Usage,
 		BaseSHA:        wsMeta.BaseSHA,
