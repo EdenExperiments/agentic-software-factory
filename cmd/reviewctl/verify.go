@@ -63,24 +63,11 @@ func parseVerifyFlags(args []string, stderr io.Writer) (verifyOptions, error) {
 	}
 	opts.receiptPath, opts.format = strings.TrimSpace(opts.receiptPath), strings.ToLower(strings.TrimSpace(opts.format))
 	opts.expectRepo, opts.expectHeadSHA, opts.expectKID = strings.TrimSpace(opts.expectRepo), strings.TrimSpace(opts.expectHeadSHA), strings.TrimSpace(opts.expectKID)
-	if err := checkVerifyArgs(fs.Args(), opts.receiptPath, opts.format); err != nil {
-		_, _ = fmt.Fprintf(stderr, "reviewctl verify: %v\n", err)
-		return verifyOptions{}, err
+	if fs.NArg() > 0 || opts.receiptPath == "" || (opts.format != "text" && opts.format != "json") {
+		_, _ = fmt.Fprintf(stderr, "reviewctl verify: invalid flags (--receipt required, --format text|json, no positional args)\n")
+		return verifyOptions{}, errors.New("invalid flags")
 	}
 	return opts, nil
-}
-
-func checkVerifyArgs(pos []string, receipt, format string) error {
-	switch {
-	case len(pos) > 0:
-		return fmt.Errorf("unexpected positional arguments: %v", pos)
-	case receipt == "":
-		return errors.New("--receipt is required")
-	case format != "text" && format != "json":
-		return fmt.Errorf("unsupported --format %q (want text or json)", format)
-	default:
-		return nil
-	}
 }
 
 func executeVerify(opts verifyOptions) (evidence.VerifyResult, error) {

@@ -242,7 +242,10 @@ func VerifyReceipt(rawEnvelope []byte, opts VerifyOptions) (VerifyResult, error)
 		return VerifyResult{Statement: stmt, ReceiptSHA256: sum, UnsignedLocal: true}, nil
 	}
 	kid, err := verifyEnvelopeSignatures(env, payloadBytes, opts.PublicKeys)
-	return VerifyResult{Statement: stmt, KeyID: kid, ReceiptSHA256: sum}, err
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	return VerifyResult{Statement: stmt, KeyID: kid, ReceiptSHA256: sum}, nil
 }
 
 func verifyEnvelopeSignatures(env Envelope, payloadBytes []byte, keys []PublicKey) (string, error) {
@@ -392,15 +395,7 @@ func isHexLen(s string, want int) bool {
 }
 
 func CheckNoLocalPathLeaks(stmt Statement, blockedPrefixes ...string) error {
-	var norm []string
-	for _, raw := range blockedPrefixes {
-		if trimmed := strings.TrimRight(strings.TrimSpace(raw), `/\`); trimmed != "" {
-			norm = append(norm, trimmed)
-			if slash := strings.ReplaceAll(trimmed, `\`, "/"); slash != trimmed {
-				norm = append(norm, slash)
-			}
-		}
-	}
+	norm := normalizeBlockedPrefixes(blockedPrefixes)
 	for _, val := range collectStatementValues(stmt) {
 		if val == "" {
 			continue
@@ -417,12 +412,26 @@ func CheckNoLocalPathLeaks(stmt Statement, blockedPrefixes ...string) error {
 	return nil
 }
 
+func normalizeBlockedPrefixes(prefixes []string) []string {
+	var norm []string
+	for _, raw := range prefixes {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), `/\`)
+		if trimmed == "" || trimmed == "." || trimmed == ".." {
+			continue
+		}
+		norm = append(norm, trimmed)
+		if slash := strings.ReplaceAll(trimmed, `\`, "/"); slash != trimmed {
+			norm = append(norm, slash)
+		}
+	}
+	return norm
+}
+
 func collectStatementValues(stmt Statement) []string {
 	p := stmt.Predicate
 	vals := []string{
-		stmt.Type, stmt.PredicateType, p.RunID, p.TaskID, p.Repo, p.Lane,
-		p.BaseSHA, p.HeadSHA, p.BundleDigest, p.Tier0Gate.Verdict,
-		p.VerificationVerdict, p.ReviewVerdictDigest, p.EventsSHA256, p.CreatedAt,
+		p.RunID, p.TaskID, p.Repo, p.Lane, p.BaseSHA, p.HeadSHA, p.BundleDigest,
+		p.Tier0Gate.Verdict, p.VerificationVerdict, p.ReviewVerdictDigest, p.EventsSHA256, p.CreatedAt,
 	}
 	for _, s := range stmt.Subject {
 		vals = append(vals, s.Name)

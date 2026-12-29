@@ -74,8 +74,8 @@ func TestReviewctlVerify_SignedAndFailClosedMatrix(t *testing.T) {
 		{"expect_repo_mismatch", "", "repo mismatch", []string{"verify", "--receipt", signedPath, "--pub-key", pub1Path, "--expect-repo", "other/repo"}, 1},
 		{"expect_sha_mismatch", "", "head_sha mismatch", []string{"verify", "--receipt", signedPath, "--pub-key", pub1Path, "--expect-head-sha", strings.Repeat("3", 40)}, 1},
 		{"expect_kid_mismatch", "", "kid mismatch", []string{"verify", "--receipt", signedPath, "--pub-key", pub1Path, "--expect-kid", "wrong"}, 1},
-		{"missing_receipt_flag", "", "--receipt is required", []string{"verify", "--pub-key", pub1Path}, 2},
-		{"invalid_format_flag", "", "unsupported --format", []string{"verify", "--receipt", signedPath, "--format", "yaml"}, 2},
+		{"missing_receipt_flag", "", "--receipt required", []string{"verify", "--pub-key", pub1Path}, 2},
+		{"invalid_format_flag", "", "--format text|json", []string{"verify", "--receipt", signedPath, "--format", "yaml"}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var outBuf, errBuf bytes.Buffer

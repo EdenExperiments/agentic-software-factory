@@ -91,7 +91,10 @@ func ParsePublicKeys(raw []byte) ([]PublicKey, error) {
 		return nil, fmt.Errorf("%w: decode public JWK: %w", ErrInvalidKey, err)
 	}
 	pk, err := publicKeyFromJWK(jwk)
-	return []PublicKey{pk}, err
+	if err != nil {
+		return nil, err
+	}
+	return []PublicKey{pk}, nil
 }
 
 func publicKeyFromJWK(jwk PublicJWK) (PublicKey, error) {

@@ -57,7 +57,7 @@ func loadEvidenceSigningKey(keyPath string) (ed25519.PrivateKey, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		return nil, "", fmt.Errorf("signing key must be a regular non-symlink 0600 file (mode=%04o)", info.Mode().Perm())
 	}
 	root, err := os.OpenRoot(filepath.Dir(clean))
@@ -73,6 +73,15 @@ func loadEvidenceSigningKey(keyPath string) (ed25519.PrivateKey, string, error) 
 }
 
 func computeRepoSkillDigestsViaOpenRoot(repoDir string, includedSkills []string) []evidence.SkillDigest {
+	includeSet := make(map[string]struct{}, len(includedSkills))
+	for _, name := range includedSkills {
+		if t := strings.TrimSpace(name); t != "" {
+			includeSet[t] = struct{}{}
+		}
+	}
+	if len(includeSet) == 0 {
+		return []evidence.SkillDigest{}
+	}
 	root, err := os.OpenRoot(strings.TrimSpace(repoDir))
 	if err != nil {
 		return []evidence.SkillDigest{}
@@ -81,12 +90,6 @@ func computeRepoSkillDigestsViaOpenRoot(repoDir string, includedSkills []string)
 	entries, err := fs.ReadDir(root.FS(), "skills")
 	if err != nil {
 		return []evidence.SkillDigest{}
-	}
-	includeSet := make(map[string]struct{}, len(includedSkills))
-	for _, name := range includedSkills {
-		if t := strings.TrimSpace(name); t != "" {
-			includeSet[t] = struct{}{}
-		}
 	}
 	digests := make([]evidence.SkillDigest, 0, len(entries))
 	for _, entry := range entries {
@@ -117,9 +120,6 @@ func hashSkillDirViaOpenRoot(root *os.Root, relDir string) (string, bool) {
 }
 
 func skillDirMatchesIncluded(root *os.Root, dirName string, includeSet map[string]struct{}) bool {
-	if len(includeSet) == 0 {
-		return true
-	}
 	if _, ok := includeSet[dirName]; ok {
 		return true
 	}

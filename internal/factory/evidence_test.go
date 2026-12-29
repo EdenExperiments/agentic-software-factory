@@ -64,7 +64,9 @@ func TestFactoryEpisode_EmitsSignedAndUnsignedLocalDSSEEvidenceReceipts(t *testi
 	// Open permissions (0644) and RequireSignedEvidence without key must fail closed.
 	badPermPath := filepath.Join(t.TempDir(), "open.key")
 	_ = os.WriteFile(badPermPath, privJWK, 0o644)
-	devEnv := newSkeletonEnv(t)
+	devEnv := newSkeletonEnv(t, func(scfg *factory.ServiceConfig, _ *config.DaemonConfig) {
+		scfg.DefaultRepoConfig.Skills.Exclude = []string{"go-test"}
+	})
 	baseCfg := factory.ServiceConfig{Backend: devEnv.backend, GitForge: devEnv.forge, WorkTracker: devEnv.forge, Agent: devEnv.agent, Budget: devEnv.budget, OpsState: devEnv.opsState, Artifacts: devEnv.artifacts, GateRunner: noopGateRunner{}, DataDir: devEnv.dataDir}
 	openCfg, reqCfg := baseCfg, baseCfg
 	openCfg.DaemonConfig.Evidence.SigningKeyPath, reqCfg.RequireSignedEvidence = badPermPath, true
@@ -75,7 +77,7 @@ func TestFactoryEpisode_EmitsSignedAndUnsignedLocalDSSEEvidenceReceipts(t *testi
 		t.Fatalf("expected RequireSignedEvidence failure, got %v", err)
 	}
 
-	// Default dev mode (no key) emits unsigned_local=true receipt rejected by strict verify.
+	// Default dev mode (no key) with all skills excluded emits unsigned_local=true receipt and zero attested skills.
 	issue2 := createIssueAsAlice(t, devEnv.forge, devEnv.repo, "[Task]: Add Mul", validIssueBody("pkg/calc/**", ""), []string{"change:feat", "factory:ready"})
 	devEnv.agent.Enqueue(happyBundleScript("pkg/calc/mul.go", "package calc\nfunc Mul(a, b int) int { return a * b }\n", "pkg/calc/mul_test.go", "package calc\nimport \"testing\"\nfunc TestMul(t *testing.T) { if Mul(2, 3) != 6 { t.Fatal(\"bad\") } }\n"))
 	if err := devEnv.svc.Emit(ctx, ingress.DomainEvent{Type: ingress.EventIssueLabeled, Repo: devEnv.repo, IssueNumber: issue2.Number, Label: workflow.LabelReady}); err != nil {
@@ -90,7 +92,7 @@ func TestFactoryEpisode_EmitsSignedAndUnsignedLocalDSSEEvidenceReceipts(t *testi
 	if _, err := evidence.VerifyReceipt(rawDev, evidence.VerifyOptions{}); !errors.Is(err, evidence.ErrUnsignedLocalRejected) {
 		t.Fatalf("expected ErrUnsignedLocalRejected, got %v", err)
 	}
-	if devRes, err := evidence.VerifyReceipt(rawDev, evidence.VerifyOptions{AllowUnsignedLocal: true}); err != nil || !devRes.UnsignedLocal {
-		t.Fatalf("expected unsigned_local opt-in pass, got %+v err=%v", devRes, err)
+	if devRes, err := evidence.VerifyReceipt(rawDev, evidence.VerifyOptions{AllowUnsignedLocal: true}); err != nil || !devRes.UnsignedLocal || len(devRes.Statement.Predicate.SkillDigests) != 0 {
+		t.Fatalf("expected unsigned_local pass with 0 attested skills, got %+v err=%v", devRes, err)
 	}
 }

@@ -86,8 +86,9 @@ func TestPAE_And_RFC7638JWKKeys(t *testing.T) {
 		[]byte(`{"kty":"OKP","crv":"Ed25519","x":"AAAA"}`), []byte(`{"kty":"OKP","crv":"Ed25519","x":"` + j1.X + `","kid":"wrong"}`),
 		[]byte(`{"keys":[]}`), dupSet, []byte(`{"keys":[],"extra":1}`),
 	} {
-		_, err := evidence.ParsePublicKeys(bad)
-		mustErrIs(t, err, evidence.ErrInvalidKey)
+		if ks, err := evidence.ParsePublicKeys(bad); ks != nil || !errors.Is(err, evidence.ErrInvalidKey) {
+			t.Fatalf("ParsePublicKeys: ks=%v err=%v", ks, err)
+		}
 	}
 	seedB64 := base64.RawURLEncoding.EncodeToString(priv1.Seed())
 	for _, bad := range [][]byte{
@@ -118,7 +119,10 @@ func TestSignVerify_TamperStrictAndUnsignedLocal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SignReceipt: %v", err)
 	}
-	res, err := evidence.VerifyReceipt(raw, evidence.VerifyOptions{PublicKeys: []evidence.PublicKey{{KeyID: kid2, Key: pub2}, {KeyID: kid1, Key: pub1}}})
+	res, err := evidence.VerifyReceipt(raw, evidence.VerifyOptions{
+		PublicKeys:      []evidence.PublicKey{{KeyID: kid2, Key: pub2}, {KeyID: kid1, Key: pub1}},
+		BlockedPrefixes: []string{".", "..", "./", "in-toto.io"},
+	})
 	if err != nil || res.KeyID != kid1 || res.UnsignedLocal || res.Statement.Predicate.SkillDigests[0].Path != "skills/a-skill" {
 		t.Fatalf("VerifyReceipt: %+v err=%v", res, err)
 	}
@@ -146,8 +150,9 @@ func TestSignVerify_TamperStrictAndUnsignedLocal(t *testing.T) {
 		{makeEnv(env.PayloadType, env.Payload, []evidence.Signature{}), evidence.VerifyOptions{AllowUnsignedLocal: true}, evidence.ErrMissingSignature},
 		{raw, evidence.VerifyOptions{PublicKeys: []evidence.PublicKey{{KeyID: "bad", Key: pub1}}}, evidence.ErrInvalidKey},
 	} {
-		_, err := evidence.VerifyReceipt(tc.raw, tc.opts)
-		mustErrIs(t, err, tc.want)
+		if got, err := evidence.VerifyReceipt(tc.raw, tc.opts); !errors.Is(err, tc.want) || got.Statement.Type != "" || got.KeyID != "" || got.ReceiptSHA256 != "" {
+			t.Fatalf("VerifyReceipt: got=%+v err=%v want=%v", got, err, tc.want)
+		}
 	}
 	inU := samplePredicate()
 	inU.UnsignedLocal = true
