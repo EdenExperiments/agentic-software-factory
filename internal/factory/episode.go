@@ -95,6 +95,8 @@ type episodeState struct {
 	riskTier          string
 	modelTier         agentspecs.ModelTier
 	modelRef          string
+	adapterType       config.AdapterType
+	adapter           agentruntime.AgentExecutionPort
 	escalated         bool
 	reservationID     string
 	episodeResRunID   string
@@ -197,6 +199,13 @@ func (s *Service) RunEpisode(ctx context.Context, args EpisodeJobArgs) error {
 	}
 	defer s.cleanupEpisodeDeferred(st)
 
+	adapterType, adapter, err := s.ResolveAdapterForLane(st.repoCfg, config.Lane(st.args.Lane))
+	if err != nil {
+		return s.handleTerminalEpisodeError(ctx, st, err)
+	}
+	st.adapterType = adapterType
+	st.adapter = adapter
+
 	if done, triageErr := s.runPreWriteTriageStage(ctx, st); triageErr != nil || done {
 		return triageErr
 	}
@@ -254,10 +263,14 @@ func (s *Service) initEpisodeState(ctx context.Context, args EpisodeJobArgs) (*e
 		return nil, false, err
 	}
 
+	lane := config.Lane(args.Lane)
+	if !config.IsValidLane(lane) {
+		lane = config.LaneWriter
+	}
 	riskTier := estimateIssueRiskTier(contract)
 	modelTier := resolveModelTierForTask(repoCfg, contract, riskTier)
-	modelRef := resolveModelRef(s.daemonCfg, string(modelTier))
-	laneTimeout := resolveLaneTimeout(repoCfg, config.Lane(args.Lane))
+	modelRef := resolveLaneModelRef(s.daemonCfg, repoCfg, lane, string(modelTier), true)
+	laneTimeout := resolveLaneTimeout(repoCfg, lane)
 
 	return &episodeState{
 		args:        args,
@@ -599,6 +612,8 @@ func (s *Service) executeEpisodeAttempts(ctx context.Context, st *episodeState) 
 		driver := &episodeDriver{
 			svc:          s,
 			st:           st,
+			adapterType:  st.adapterType,
+			adapter:      st.adapter,
 			attempt:      attempt,
 			sessionScope: sessionScope,
 			resume:       attempt > 1 && !st.escalated,
@@ -788,8 +803,8 @@ func (s *Service) runPrePushReviewAndRoute(
 		Gate:             payload.GateReport,
 		ReviewConfig:     st.repoCfg.Review,
 		WriterModel:      st.modelRef,
-		LensModel:        resolveModelRef(s.daemonCfg, "standard"),
-		CriticModel:      resolveModelRef(s.daemonCfg, "critic"),
+		LensModel:        resolveLaneModelRef(s.daemonCfg, st.repoCfg, config.LaneReviewer, "standard", false),
+		CriticModel:      resolveLaneModelRef(s.daemonCfg, st.repoCfg, config.LaneCritic, "critic", false),
 		PriorFindings:    st.priorFindings,
 	})
 	if err != nil {
@@ -1109,6 +1124,8 @@ func (s *Service) settleOrReleaseEpisodeBudget(ctx context.Context, st *episodeS
 type episodeDriver struct {
 	svc          *Service
 	st           *episodeState
+	adapterType  config.AdapterType
+	adapter      agentruntime.AgentExecutionPort
 	attempt      int
 	sessionScope string
 	resume       bool
@@ -1117,7 +1134,7 @@ type episodeDriver struct {
 }
 
 func (d *episodeDriver) SupportsReattach() bool {
-	return d.svc.agent.Capabilities().SupportsReattach
+	return d.adapter.Capabilities().SupportsReattach
 }
 
 func (d *episodeDriver) PrepareWorkspace(ctx context.Context, req durable.EpisodeRequest) (durable.WorkspaceHandle, error) {
@@ -1426,6 +1443,7 @@ func (d *episodeDriver) persistPromptArtifacts(ctx context.Context, runID, baseS
 		"run_id":           runID,
 		"claim_epoch":      d.st.task.ClaimEpoch,
 		"lane":             d.st.args.Lane,
+		"adapter":          d.adapterType,
 		"model":            d.st.modelRef,
 		"model_tier":       d.st.modelTier,
 		"base_sha":         baseSHA,
@@ -1451,7 +1469,7 @@ func (d *episodeDriver) LaunchAgent(ctx context.Context, req durable.EpisodeRequ
 		RunID:   req.RunID,
 		TaskID:  req.TaskID,
 		Lane:    string(req.Lane),
-		Adapter: string(d.st.repoCfg.Execution.DefaultAdapter),
+		Adapter: string(d.adapterType),
 		Model:   d.st.modelRef,
 		Status:  "running",
 	}); err != nil {
@@ -1473,7 +1491,7 @@ func (d *episodeDriver) LaunchAgent(ctx context.Context, req durable.EpisodeRequ
 		goModCacheDir = d.svc.goModCacheDir
 	}
 
-	handle, err := d.svc.agent.Submit(ctx, agentruntime.RunRequest{
+	handle, err := d.adapter.Submit(ctx, agentruntime.RunRequest{
 		RunID:         req.RunID,
 		SessionScope:  d.sessionScope,
 		RepoFullName:  req.Repo,
@@ -1483,7 +1501,8 @@ func (d *episodeDriver) LaunchAgent(ctx context.Context, req durable.EpisodeRequ
 		Round:         max(1, d.st.args.Round),
 		Attempt:       d.attempt,
 		Lane:          req.Lane,
-		Scope:         agentruntime.RunScopeWriter,
+		Scope:         agentruntime.RunScopeForLane(req.Lane, false),
+		ReadOnly:      req.Lane == config.LaneReviewer || req.Lane == config.LanePRReview,
 		Model:         d.st.modelRef,
 		Image:         d.st.repoCfg.Sandbox.Image,
 		WorkspaceDir:  ws.WorkDir,
@@ -1581,7 +1600,7 @@ func (d *episodeDriver) AwaitCompletion(
 			if d.svc.llmRegistry != nil {
 				d.svc.llmRegistry.RevokeRun(id, "trajectory watchdog tripped")
 			}
-			return d.svc.agent.Cancel(cctx, id)
+			return d.adapter.Cancel(cctx, id)
 		},
 	})
 
@@ -1590,7 +1609,7 @@ func (d *episodeDriver) AwaitCompletion(
 		return durable.AgentCompletionResult{}, streamErr
 	}
 
-	status, err := d.svc.agent.Status(ctx, req.RunID)
+	status, err := d.adapter.Status(ctx, req.RunID)
 	if err != nil {
 		return durable.AgentCompletionResult{}, workflow.NewWorkflowError(workflow.ErrorClassTransientInfra, "agent_status_failed", "failed to query agent status", err)
 	}
@@ -1611,7 +1630,7 @@ func (d *episodeDriver) AwaitCompletion(
 }
 
 func (d *episodeDriver) ensureAgentAttached(ctx context.Context, runID string, launch durable.AgentLaunchHandle) error {
-	_, err := d.svc.agent.Status(ctx, runID)
+	_, err := d.adapter.Status(ctx, runID)
 	if err == nil {
 		return nil
 	}
@@ -1628,13 +1647,13 @@ func (d *episodeDriver) ensureAgentAttached(ctx context.Context, runID string, l
 		handle.SessionID = launch.SessionID
 		handle.Endpoint = launch.Endpoint
 	}
-	if oc, ok := d.svc.agent.(openCodeReattacher); ok {
+	if oc, ok := d.adapter.(openCodeReattacher); ok {
 		if rErr := oc.Reattach(ctx, handle, handle.ServerAuth); rErr != nil {
 			return workflow.NewWorkflowError(workflow.ErrorClassTransientInfra, "agent_reattach_failed", "failed to reattach opencode container", rErr)
 		}
 		return nil
 	}
-	if sr, ok := d.svc.agent.(simpleReattacher); ok {
+	if sr, ok := d.adapter.(simpleReattacher); ok {
 		if rErr := sr.Reattach(ctx, handle); rErr != nil {
 			return workflow.NewWorkflowError(workflow.ErrorClassTransientInfra, "agent_reattach_failed", "failed to reattach agent run", rErr)
 		}
@@ -1644,7 +1663,7 @@ func (d *episodeDriver) ensureAgentAttached(ctx context.Context, runID string, l
 }
 
 func (d *episodeDriver) streamAndWatchRun(ctx context.Context, runID string, watchdog *agentruntime.TrajectoryWatchdog) error {
-	events, err := d.svc.agent.Stream(ctx, runID)
+	events, err := d.adapter.Stream(ctx, runID)
 	if err != nil {
 		return workflow.NewWorkflowError(workflow.ErrorClassTransientInfra, "agent_stream_failed", "failed to open agent event stream", err)
 	}
@@ -1685,7 +1704,7 @@ func writeStreamEventLine(w io.Writer, ev agentruntime.StreamEvent) {
 
 func (d *episodeDriver) collectRunUsage(ctx context.Context, runID string) core.LLMUsage {
 	var usage core.LLMUsage
-	if rep, err := d.svc.agent.GetUsage(ctx, runID); err == nil {
+	if rep, err := d.adapter.GetUsage(ctx, runID); err == nil {
 		usage = rep.Usage
 	}
 	if d.svc.llmRegistry != nil {
@@ -2151,6 +2170,15 @@ func inferProviderForModel(model string) metering.Provider {
 	default:
 		return metering.ProviderAnthropic
 	}
+}
+
+func resolveLaneModelRef(daemonCfg config.DaemonConfig, repoCfg config.RepoConfig, lane config.Lane, fallbackAlias string, respectRouting bool) string {
+	if !respectRouting || lane != config.LaneWriter || !repoCfg.Execution.ModelRouting.Enabled {
+		if lc, ok := repoCfg.Execution.Lanes[lane]; ok && strings.TrimSpace(lc.Model) != "" {
+			return resolveModelRef(daemonCfg, lc.Model)
+		}
+	}
+	return resolveModelRef(daemonCfg, fallbackAlias)
 }
 
 func resolveLaneTimeout(repoCfg config.RepoConfig, lane config.Lane) time.Duration {

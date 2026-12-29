@@ -195,7 +195,7 @@ func TestEnsureAgentAttached_PassesServerAuth(t *testing.T) {
 	t.Parallel()
 	ag := &recordingOpenCodeAgent{statusErr: agentruntime.ErrRunNotFound}
 	drv := &episodeDriver{
-		svc: &Service{agent: ag},
+		adapter: ag,
 	}
 	launch := durable.AgentLaunchHandle{
 		ContainerID: "ctr-1",

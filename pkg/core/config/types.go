@@ -57,6 +57,8 @@ type AdapterType string
 const (
 	AdapterOpenCode    AdapterType = "opencode"
 	AdapterACP         AdapterType = "acp"
+	AdapterClaudeCode  AdapterType = "claude_code"
+	AdapterCodex       AdapterType = "codex"
 	AdapterAntigravity AdapterType = "antigravity"
 	AdapterLLMDirect   AdapterType = "llm_direct"
 )
@@ -64,7 +66,7 @@ const (
 // IsValidAdapterType reports whether adapter is a supported AdapterType.
 func IsValidAdapterType(adapter AdapterType) bool {
 	switch adapter {
-	case AdapterOpenCode, AdapterACP, AdapterAntigravity, AdapterLLMDirect:
+	case AdapterOpenCode, AdapterACP, AdapterClaudeCode, AdapterCodex, AdapterAntigravity, AdapterLLMDirect:
 		return true
 	default:
 		return false
