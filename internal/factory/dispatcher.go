@@ -1211,10 +1211,7 @@ func (s *Service) claimAndDispatchTask(
 	}
 
 	branchName := resolveTaskBranchName(existing, issue, gateRes.Contract)
-	baseBranch := strings.TrimSpace(prep.repoMeta.DefaultBranch)
-	if baseBranch == "" {
-		baseBranch = "main"
-	}
+	baseBranch := resolveBaseBranchName(durable.Task{}, prep.repoMeta)
 	runID, err := agentruntime.FormatCanonicalRunID(repo.String(), issue.Number, int(epoch), round, config.Lane(tr.OriginLane), 1)
 	if err != nil {
 		runID = agentruntime.CanonicalRunID(s.nextID("run"))
@@ -1222,8 +1219,11 @@ func (s *Service) claimAndDispatchTask(
 	runIDStr := runID.String()
 	claimID := s.nextID("claim")
 
+	req, err := buildClaimRequest(existing, taskID, repo.String(), issue.Number, tr, epoch, gateRes, branchName, baseBranch, runIDStr, claimID, round, occurredAt)
+	if err != nil {
+		return err
+	}
 	s.syncIssueLabels(ctx, repo, issue.Number, tr.AddLabels, tr.RemoveLabels)
-	req := buildClaimRequest(existing, taskID, repo.String(), issue.Number, tr, epoch, gateRes, branchName, baseBranch, runIDStr, claimID, round, occurredAt)
 	_, err = s.backend.ClaimAndEnqueue(ctx, req)
 	if err != nil {
 		s.syncIssueLabels(ctx, repo, issue.Number, nil, tr.AddLabels)
@@ -1248,7 +1248,11 @@ func buildClaimRequest(
 	branchName, baseBranch, runID, claimID string,
 	round int,
 	occurredAt time.Time,
-) durable.ClaimAndEnqueueRequest {
+) (durable.ClaimAndEnqueueRequest, error) {
+	configSnapshot, err := config.MarshalRepoConfigSnapshot(gateRes.RepoConfig)
+	if err != nil {
+		return durable.ClaimAndEnqueueRequest{}, workflow.NewWorkflowError(workflow.ErrorClassTerminalPolicy, "claim_config_snapshot_failed", "failed to snapshot effective /factory.yml on claim", err)
+	}
 	owningPaths := []string{}
 	if gateRes.Contract != nil {
 		owningPaths = gateRes.Contract.OwningPaths
@@ -1273,15 +1277,16 @@ func buildClaimRequest(
 		ClaimID:     claimID,
 		OwningPaths: owningPaths,
 		JobArgs: EpisodeJobArgs{
-			TaskID:       taskID,
-			Repo:         repo,
-			IssueNumber:  issueNum,
-			ClaimID:      claimID,
-			ClaimEpoch:   epoch,
-			Lane:         tr.OriginLane,
-			Round:        round,
-			SnapshotHash: gateRes.SnapshotHash,
-			OwningPaths:  owningPaths,
+			TaskID:             taskID,
+			Repo:               repo,
+			IssueNumber:        issueNum,
+			ClaimID:            claimID,
+			ClaimEpoch:         epoch,
+			Lane:               tr.OriginLane,
+			Round:              round,
+			SnapshotHash:       gateRes.SnapshotHash,
+			OwningPaths:        owningPaths,
+			ConfigSnapshotJSON: append([]byte(nil), configSnapshot...),
 		},
 	}
 	if existing != nil {
@@ -1299,7 +1304,7 @@ func buildClaimRequest(
 			LastEventAt:       optionalTimePtr(occurredAt),
 		}
 	}
-	return req
+	return req, nil
 }
 
 func (s *Service) tryWakeQueuedTasks(ctx context.Context, repo forge.RepoID) {

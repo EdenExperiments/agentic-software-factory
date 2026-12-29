@@ -27,6 +27,7 @@ func ParseDaemonConfig(data []byte) (DaemonConfig, error) {
 		return DaemonConfig{}, fmt.Errorf("parse daemon config: %w", err)
 	}
 	cfg.Extensions = exts
+	applyDefaultConcurrencyLanes(&cfg.Concurrency)
 	if err := validateDaemonConfig(cfg); err != nil {
 		return DaemonConfig{}, err
 	}
@@ -266,6 +267,9 @@ func validateEnrolledRepos(repos []EnrolledRepoConfig) error {
 	for i, r := range repos {
 		if isBlank(r.Owner) || isBlank(r.Name) {
 			return fmt.Errorf("enrolled_repos[%d] owner and name must not be empty", i)
+		}
+		if r.InstallationID < 0 {
+			return fmt.Errorf("enrolled_repos[%d].installation_id must be >= 0", i)
 		}
 		if err := validateNonNegFloat(fmt.Sprintf("enrolled_repos[%d].max_cost_usd_per_day", i), r.MaxCostUSDPerDay); err != nil {
 			return err

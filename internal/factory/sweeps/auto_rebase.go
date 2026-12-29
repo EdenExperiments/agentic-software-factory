@@ -13,6 +13,7 @@ import (
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable"
+	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/secretclassifier"
 )
@@ -311,8 +312,9 @@ func validateRebaseRequest(req RebaseRequest) error {
 // LocalGitRebaseRunner executes hardened host-side git rebase and --force-with-lease
 // pushes using ephemeral GIT_ASKPASS auth and optional CommitSigner config.
 type LocalGitRebaseRunner struct {
-	tokenProvider func(ctx context.Context) (string, error)
-	signer        *CommitSigner
+	tokenProvider     func(ctx context.Context) (string, error)
+	repoTokenProvider func(ctx context.Context, repo forge.RepoID) (string, error)
+	signer            *CommitSigner
 }
 
 // NewLocalGitRebaseRunner constructs a LocalGitRebaseRunner.
@@ -323,9 +325,14 @@ func NewLocalGitRebaseRunner(tokenProvider func(ctx context.Context) (string, er
 	}
 }
 
+// NewRepoLocalGitRebaseRunner constructs a LocalGitRebaseRunner with repo-scoped token resolution.
+func NewRepoLocalGitRebaseRunner(repoProvider func(ctx context.Context, repo forge.RepoID) (string, error), fallback func(ctx context.Context) (string, error), signer *CommitSigner) *LocalGitRebaseRunner {
+	return &LocalGitRebaseRunner{tokenProvider: fallback, repoTokenProvider: repoProvider, signer: signer}
+}
+
 // RemoteBranchSHA inspects refs/heads/<branch> on req.RemoteURL via hardened ls-remote.
 func (g *LocalGitRebaseRunner) RemoteBranchSHA(ctx context.Context, req RebaseRequest) (string, bool, error) {
-	cred, err := g.resolveCred(ctx)
+	cred, err := g.resolveCred(ctx, req.Repo)
 	if err != nil {
 		return "", false, err
 	}
@@ -350,7 +357,7 @@ func (g *LocalGitRebaseRunner) RebaseOntoBase(ctx context.Context, req RebaseReq
 		return RebaseResult{}, err
 	}
 	baseRef := "refs/heads/" + strings.TrimPrefix(strings.TrimSpace(req.BaseBranch), "refs/heads/")
-	if err := g.fetchBase(ctx, repoDir, req.RemoteURL, baseRef); err != nil {
+	if err := g.fetchBase(ctx, req.Repo, repoDir, req.RemoteURL, baseRef); err != nil {
 		return RebaseResult{}, err
 	}
 	baseSHA, err := g.revParse(ctx, repoDir, "FETCH_HEAD")
@@ -398,7 +405,7 @@ func (g *LocalGitRebaseRunner) PushWithLease(ctx context.Context, req PushLeaseR
 	if !gitSHARegexp.MatchString(strings.TrimSpace(req.ExpectedRemoteSHA)) {
 		return errors.New("local rebase push: expected_remote_sha must be a 40-char hex git SHA")
 	}
-	cred, err := g.resolveCred(ctx)
+	cred, err := g.resolveCred(ctx, req.Repo)
 	if err != nil {
 		return err
 	}
@@ -409,15 +416,21 @@ func (g *LocalGitRebaseRunner) PushWithLease(ctx context.Context, req PushLeaseR
 	return err
 }
 
-func (g *LocalGitRebaseRunner) resolveCred(ctx context.Context) (string, error) {
-	if g == nil || g.tokenProvider == nil {
+func (g *LocalGitRebaseRunner) resolveCred(ctx context.Context, rawRepo string) (string, error) {
+	if g == nil {
+		return "", nil
+	}
+	if owner, name, ok := strings.Cut(strings.TrimSpace(rawRepo), "/"); ok && g.repoTokenProvider != nil && strings.TrimSpace(owner) != "" && strings.TrimSpace(name) != "" {
+		return g.repoTokenProvider(ctx, forge.RepoID{Owner: strings.TrimSpace(owner), Name: strings.TrimSpace(name)})
+	}
+	if g.tokenProvider == nil {
 		return "", nil
 	}
 	return g.tokenProvider(ctx)
 }
 
-func (g *LocalGitRebaseRunner) fetchBase(ctx context.Context, repoDir, remoteURL, baseRef string) error {
-	cred, err := g.resolveCred(ctx)
+func (g *LocalGitRebaseRunner) fetchBase(ctx context.Context, rawRepo, repoDir, remoteURL, baseRef string) error {
+	cred, err := g.resolveCred(ctx, rawRepo)
 	if err != nil {
 		return err
 	}

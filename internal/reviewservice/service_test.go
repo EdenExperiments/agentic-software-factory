@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +18,8 @@ import (
 	"github.com/EdenExperiments/agentic-software-factory/internal/codeintel"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
+	"github.com/EdenExperiments/agentic-software-factory/internal/forge/github"
+	"github.com/EdenExperiments/agentic-software-factory/internal/ingress"
 	"github.com/EdenExperiments/agentic-software-factory/internal/reviewservice"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
@@ -465,5 +471,102 @@ func TestService_PathB_DefaultEngineWithLLMAndSnapshotReader(t *testing.T) {
 	}
 	if llm.calls.Load() == 0 || len(verdict.Findings) != 1 || verdict.OverallSeverity != reviewengine.SeverityHigh {
 		t.Fatalf("unexpected verdict from default engine: calls=%d verdict=%+v", llm.calls.Load(), verdict)
+	}
+}
+
+type recordingPathAEnqueuer struct {
+	reqs []reviewservice.PathAReviewRequest
+}
+
+func (e *recordingPathAEnqueuer) EnqueuePathAReview(_ context.Context, req reviewservice.PathAReviewRequest) (int64, error) {
+	e.reqs = append(e.reqs, req)
+	return int64(len(e.reqs)), nil
+}
+
+func TestService_Emit_PathAPREventsRatingsAndPATSelfReview(t *testing.T) {
+	t.Parallel()
+	ctx, repo, ff := context.Background(), forge.RepoID{Owner: "acme", Name: "app"}, fake.New()
+	clk := core.FixedClock{Time: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)}
+	ff.SeedRepository(forge.Repository{ID: repo, FullName: repo.String(), DefaultBranch: "main", Private: true, Visibility: forge.VisibilityPrivate})
+	ff.SetUserPermission(repo, "alice", forge.PermissionWrite)
+	ff.SetUserPermission(repo, "bob", forge.PermissionRead)
+	pr := ff.SeedPullRequest(repo, forge.PullRequest{Number: 42, Title: "Ext", State: "open", HeadRef: "feat/ext", HeadSHA: "head42abc", BaseRef: "main", BaseSHA: "base42abc", Author: forge.User{Login: "alice"}})
+	ff.SeedPRDiff(repo, pr.Number, sampleUnifiedDiff)
+
+	store, enq := reviewservice.NewMemoryStore(), &recordingPathAEnqueuer{}
+	svc, _ := reviewservice.NewService(reviewservice.ServiceConfig{
+		Store: store, Engine: &stubEngine{verdict: sampleVerdict(reviewengine.ReviewModePROnly, reviewengine.DecisionApprove, reviewengine.SeverityLow, 0.05)},
+		Forge: ff, Tracker: ff, Clock: clk, FactoryBotLogins: []string{"factory-bot[bot]"},
+	})
+	svc.SetEnqueuer(enq)
+	for _, ev := range []ingress.DomainEvent{
+		{ID: "e1", Type: ingress.EventPullRequestOpened, Repo: repo, PRNumber: 42, HeadSHA: "head42abc", Actor: forge.User{Login: "alice"}, PullRequest: &pr},
+		{ID: "e2", Type: ingress.EventPullRequestSynchronize, Repo: repo, PRNumber: 42, HeadSHA: "head42def", Actor: forge.User{Login: "alice"}},
+		{ID: "e3", Type: ingress.EventPullRequestLabeled, Repo: repo, PRNumber: 42, HeadSHA: "head42def", Label: reviewservice.DefaultOptInLabel, Actor: forge.User{Login: "maintainer"}},
+		{ID: "e4", Type: ingress.EventPullRequestLabeled, Repo: repo, PRNumber: 42, HeadSHA: "head42def", Label: "documentation", Actor: forge.User{Login: "maintainer"}},
+		{ID: "e5", Type: ingress.EventPullRequestOpened, Repo: repo, PRNumber: 99, HeadSHA: "botsha", Actor: forge.User{Login: "factory-bot[bot]"}, PullRequest: &forge.PullRequest{Number: 99, Author: forge.User{Login: "factory-bot[bot]"}}},
+	} {
+		_ = svc.Emit(ctx, ev)
+	}
+	if _, err := svc.ReviewPathA(ctx, enq.reqs[0]); err != nil || len(enq.reqs) != 3 || enq.reqs[0].BaseSHA != "base42abc" || enq.reqs[2].TriggerActor != "maintainer" {
+		t.Fatalf("PathA enqueue/run mismatch: reqs=%+v err=%v", enq.reqs, err)
+	}
+	for _, ev := range []ingress.DomainEvent{
+		{ID: "r1", Type: ingress.EventIssueCommentCreated, Repo: repo, IssueNumber: 42, CommentID: 501, Actor: forge.User{Login: "alice"}, CommentBody: "Thanks!\nreview-rating: F-01 helpful"},
+		{ID: "r-bob", Type: ingress.EventIssueCommentCreated, Repo: repo, IssueNumber: 42, CommentID: 504, Actor: forge.User{Login: "bob"}, CommentBody: "review-rating: F-02 false_positive"},
+		{ID: "r2", Type: ingress.EventIssueCommentCreated, Repo: repo, IssueNumber: 42, CommentID: 502, Actor: forge.User{Login: "alice"}, CommentBody: reviewservice.ReviewMarker + "\nreview-rating: F-02 false_positive"},
+		{ID: "r3", Type: ingress.EventIssueCommentCreated, Repo: repo, IssueNumber: 777, CommentID: 503, Actor: forge.User{Login: "alice"}, CommentBody: "review-rating: F-01 helpful"},
+	} {
+		if err := svc.Emit(ctx, ev); err != nil {
+			t.Fatalf("Emit(%s): %v", ev.ID, err)
+		}
+	}
+	ff.SetFaultHook(fake.OpGetUserPermission, func(context.Context, fake.Operation, forge.RepoID) error { return errors.New("perm err") })
+	if err := svc.Emit(ctx, ingress.DomainEvent{ID: "r-err", Type: ingress.EventIssueCommentCreated, Repo: repo, IssueNumber: 42, CommentID: 505, Actor: forge.User{Login: "alice"}, CommentBody: "review-rating: F-02 false_positive"}); err == nil {
+		t.Fatal("expected fail-closed error on rater permission lookup failure")
+	}
+	ff.SetFaultHook(fake.OpGetUserPermission, nil)
+	prRec, ok, _ := store.GetPRReviewByKey(ctx, reviewengine.PathAIdempotencyKey(repo.String(), 42, "head42abc"))
+	if ratings, err := store.ListFeedbackRatingsByReview(ctx, prRec.ReviewID); !ok || err != nil || len(ratings) != 1 || ratings[0].Rating != string(reviewengine.RatingUseful) || ratings[0].Rater != "alice" || ratings[0].Fingerprint != "sec-hmac:internal/auth/token.go" {
+		t.Fatalf("unexpected feedback ratings: ok=%v ratings=%+v err=%v", ok, ratings, err)
+	}
+	var lastBody string
+	var labels []string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST /repos/acme/app/statuses/sha21":
+			_, _ = w.Write([]byte(`{"id":9,"state":"success"}`))
+		case "POST /repos/acme/app/pulls/21/reviews":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message":"Unprocessable Entity","errors":["Review Can not request changes on your own pull request"]}`))
+		case "GET /repos/acme/app/issues/21/comments":
+			_, _ = w.Write([]byte(`[]`))
+		case "POST /repos/acme/app/issues/21/comments":
+			var p map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			lastBody = p["body"]
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 88, "body": lastBody})
+		case "POST /repos/acme/app/issues/21/labels":
+			var p struct{ Labels []string }
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			labels = append(labels, p.Labels...)
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+	patAuth, _ := github.NewPATAuthProvider(github.PATConfig{PersonalAccessToken: "pat-live-test", AllowPAT: true})
+	ghClient, _ := github.NewClient(github.ClientConfig{Auth: patAuth, BaseURL: ghSrv.URL, Clock: clk, Throttler: github.NewWriteThrottler(github.ThrottlerConfig{RatePerSecond: 100, Burst: 100, Clock: clk})})
+	verdict := sampleVerdict(reviewengine.ReviewModePROnly, reviewengine.DecisionSendBack, reviewengine.SeverityHigh, 0.08)
+	verdict.IdempotencyKey = reviewengine.PathAIdempotencyKey(repo.String(), 21, "sha21")
+	if res, err := reviewservice.NewReviewPublisher(reviewservice.PublisherConfig{Forge: ghClient, Tracker: ghClient, UseCommitStatusFallback: true}).PublishVerdict(ctx, repo, 21, "sha21", sampleUnifiedDiff, verdict); err != nil || !res.UsedCommitStatusFallback || !res.UsedSelfReviewFallback || res.SelfReviewLabel != reviewservice.LabelChangesRequested || res.MarkerCommentID != 88 || res.InlineCommentsPosted != 0 || !strings.Contains(lastBody, reviewservice.ReviewMarker) || !strings.Contains(lastBody, "internal/auth/token.go:13") || !slices.Contains(labels, reviewservice.LabelChangesRequested) {
+		t.Fatalf("live PAT fallback failed: res=%+v err=%v body=%q labels=%v", res, err, lastBody, labels)
+	}
+	for _, cfg := range []reviewservice.PublisherConfig{{Forge: ghClient, UseCommitStatusFallback: true}, {Forge: ghClient, Tracker: ghClient}} {
+		if _, err := reviewservice.NewReviewPublisher(cfg).PublishVerdict(ctx, repo, 21, "sha21", sampleUnifiedDiff, verdict); err == nil {
+			t.Fatalf("expected fail-closed error for publisher cfg %+v", cfg)
+		}
 	}
 }

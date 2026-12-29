@@ -10,13 +10,17 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/EdenExperiments/agentic-software-factory/internal/agentruntime"
+	agentfake "github.com/EdenExperiments/agentic-software-factory/internal/agentruntime/fake"
 	"github.com/EdenExperiments/agentic-software-factory/internal/durable"
 	"github.com/EdenExperiments/agentic-software-factory/internal/factory/gate"
 	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	forgefake "github.com/EdenExperiments/agentic-software-factory/internal/forge/fake"
+	"github.com/EdenExperiments/agentic-software-factory/internal/ingress"
 	"github.com/EdenExperiments/agentic-software-factory/internal/llmproxy"
+	"github.com/EdenExperiments/agentic-software-factory/internal/ops"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/config"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core/workflow"
@@ -425,5 +429,65 @@ func TestRunGateAndPersist_RejectsEscapingSymlink(t *testing.T) {
 	}
 	if report.Passed || report.Verdict != gate.VerdictTerminalPolicy || report.FailureCode != "bundle_symlink_escape" {
 		t.Fatalf("expected bundle_symlink_escape terminal policy report, got %+v", report)
+	}
+}
+
+type captureClaimBackend struct {
+	*MemoryBackend
+	captured []EpisodeJobArgs
+}
+
+func (b *captureClaimBackend) ClaimAndEnqueue(ctx context.Context, req durable.ClaimAndEnqueueRequest) (durable.ClaimAndEnqueueResult, error) {
+	if args, ok := req.JobArgs.(EpisodeJobArgs); ok {
+		b.captured = append(b.captured, args)
+	}
+	orig := b.handler
+	b.setEpisodeHandler(nil)
+	res, err := b.MemoryBackend.ClaimAndEnqueue(ctx, req)
+	b.setEpisodeHandler(orig)
+	return res, err
+}
+
+func TestImmutableFactoryYMLSnapshot_AndRepoTokenPusher(t *testing.T) {
+	t.Parallel()
+	ctx, repo := context.Background(), forge.RepoID{Owner: "your-org", Name: "your-repo"}
+	daemonCfg := config.DaemonConfig{
+		Version: 1, DataDir: t.TempDir(), GitHub: config.GitHubConfig{AuthMode: "app", AppID: 1},
+		Models:        config.ModelsConfig{Aliases: map[string]string{"fast": "anthropic/claude-haiku-4-5", "standard": "anthropic/claude-sonnet-4-6", "frontier": "anthropic/claude-opus-4-6"}},
+		Budgets:       config.DaemonBudgetsConfig{GlobalMaxCostUSDPerDay: 50, DefaultRepoMaxCostUSDPerDay: 25, DefaultMaxCostUSDPerTask: config.RiskTieredBudget{Low: 2, Medium: 5, High: 12}, ReservationTTL: config.Duration(30 * time.Minute)},
+		Concurrency:   config.ConcurrencyConfig{MaxActiveContainers: 2, PerRepoMaxActive: 1, Lanes: config.DefaultConcurrencyLanes()},
+		Sandbox:       config.DaemonSandboxConfig{WriterRuntime: "docker", PathARuntime: "runsc", AllowedImagePrefixes: []string{"ghcr.io/your-org/factory-sandbox-"}, RequireDigestPinning: true},
+		EnrolledRepos: []config.EnrolledRepoConfig{{Owner: repo.Owner, Name: repo.Name, Enabled: true, MaxCostUSDPerDay: 25, ActivePollInterval: config.Duration(10 * time.Second), IdlePollInterval: config.Duration(45 * time.Second)}},
+	}
+	opsState, _ := ops.NewMemoryOpsStateStore(ops.OpsStateConfig{InitialState: core.DaemonStateRunning})
+	budget, _ := ops.NewMemoryBudgetStore(ops.BudgetConfig{DefaultTTL: 30 * time.Minute, DefaultTaskCapUSD: 5, DefaultRepoDailyCapUSD: 25, DefaultGlobalDailyCapUSD: 50})
+	ff := forgefake.New(forgefake.WithAutoResolveCoAuthor(true))
+	ff.SeedRepository(forge.Repository{ID: repo, FullName: repo.String(), DefaultBranch: "main", Visibility: forge.VisibilityPrivate, Private: true})
+	ff.SetUserPermission(repo, "alice", forge.PermissionWrite)
+	capBackend := &captureClaimBackend{MemoryBackend: NewMemoryBackend(MemoryBackendConfig{SyncDispatch: true})}
+	svc, _ := NewService(ServiceConfig{DaemonConfig: daemonCfg, Backend: capBackend, GitForge: ff, WorkTracker: ff, Agent: agentfake.NewFakeAgentAdapter(agentfake.Config{}), Budget: budget, OpsState: opsState, DryRun: true, DataDir: daemonCfg.DataDir})
+	ff.SeedFile(repo, "main", "factory.yml", []byte("version: 1\nsandbox:\n  image: \"ghcr.io/your-org/factory-sandbox-go@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nquality:\n  max_diff_lines: 333\n  owning_paths_enforcement: strict\nreview:\n  max_rounds: 2\n"))
+	ff.SetActor(forge.User{ID: 77, Login: "alice"})
+	issue, _ := ff.CreateIssue(ctx, repo, "[Task]: Snapshot test", "## Summary / Goal\nVerify\n\n## Scope & Owning Paths\n- `pkg/calc/**`\n\n## Acceptance Criteria\n- AC-1: Immutable\n\n## Verification\n- `go test ./...`\n\n## Out of Scope\n- cmd/**\n", []string{"change:feat", workflow.LabelReady})
+	if err := svc.Emit(ctx, ingress.DomainEvent{ID: "ev-snap", Type: ingress.EventIssueOpened, Source: ingress.SourcePoller, Repo: repo, IssueNumber: issue.Number, Actor: forge.User{ID: 77, Login: "alice"}, OccurredAt: time.Now().UTC(), Issue: &issue}); err != nil || len(capBackend.captured) != 1 || len(capBackend.captured[0].ConfigSnapshotJSON) == 0 {
+		t.Fatalf("Emit/claim snapshot failed: err=%v captured=%+v", err, capBackend.captured)
+	}
+	claimed := capBackend.captured[0]
+	ff.SeedFile(repo, "main", "factory.yml", []byte("version: 1\nunknown_drifted_key: true\nquality:\n  max_diff_lines: 9999\n"))
+	if st, skip, err := svc.initEpisodeState(ctx, claimed); err != nil || skip || st.repoCfg.Quality.MaxDiffLines != 333 || st.repoCfg.Quality.OwningPathsEnforcement != "strict" || st.repoCfg.Review.MaxRounds != 2 {
+		t.Fatalf("episode config drifted: skip=%v err=%v st=%+v", skip, err, st)
+	}
+	var snap config.RepoConfigSnapshot
+	_ = json.Unmarshal(claimed.ConfigSnapshotJSON, &snap)
+	snap.Config.Quality.MaxDiffLines = 99999
+	tampered := claimed
+	tampered.ConfigSnapshotJSON, _ = json.Marshal(snap)
+	if _, _, err := svc.initEpisodeState(ctx, tampered); err == nil || workflow.ClassifyError(err) != workflow.ErrorClassTerminalPolicy {
+		t.Fatalf("expected terminal_policy on tampered snapshot, got %v", err)
+	}
+	wantRepo, sentinelErr := forge.RepoID{Owner: "org-two", Name: "service-b"}, errors.New("stop-after-auth")
+	var gotRepo forge.RepoID
+	if err := NewRepoAskPassGitPusher(func(_ context.Context, r forge.RepoID) (string, error) { gotRepo = r; return "", sentinelErr }, nil).Push(ctx, PushRequest{Repo: wantRepo, RepoDir: t.TempDir(), RemoteURL: "https://github.com/org-two/service-b.git", Branch: "feat/1"}); !errors.Is(err, sentinelErr) || gotRepo != wantRepo {
+		t.Fatalf("RepoTokenProvider got repo=%+v err=%v", gotRepo, err)
 	}
 }

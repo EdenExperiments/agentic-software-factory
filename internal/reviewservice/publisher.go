@@ -87,29 +87,55 @@ func (p *ReviewPublisher) PublishVerdict(
 	}
 
 	reviewBody := baseSummary
-	used422, reviewID, err := p.submitReviewWith422Fallback(ctx, repo, prNumber, headSHA, baseSummary, inlineComments)
+	used422, usedSelfReview, reviewID, err := p.submitReviewWithFallback(ctx, repo, prNumber, headSHA, baseSummary, inlineComments)
 	if err != nil {
 		return res, err
 	}
 	res.ReviewID = reviewID
 	res.UsedInline422Fallback = used422
-	if used422 {
-		reviewBody = p.redact(FoldInlineCommentsIntoSummary(baseSummary, inlineComments))
+	res.UsedSelfReviewFallback = usedSelfReview
+	if used422 || usedSelfReview {
+		if len(inlineComments) > 0 {
+			reviewBody = p.redact(FoldInlineCommentsIntoSummary(baseSummary, inlineComments))
+			res.FoldedFindingsCount += len(inlineComments)
+		}
 		res.InlineCommentsPosted = 0
-		res.FoldedFindingsCount += len(inlineComments)
 		res.SummaryBody = reviewBody
 	} else {
 		res.InlineCommentsPosted = len(inlineComments)
 	}
 
-	if p.tracker != nil {
-		cm, err := p.tracker.UpsertMarkerComment(ctx, repo, prNumber, ReviewMarker, reviewBody)
-		if err != nil {
-			return res, fmt.Errorf("upsert marker comment: %w", err)
-		}
-		res.MarkerCommentID = cm.ID
+	if err := p.publishMarkerAndLabel(ctx, repo, prNumber, reviewBody, verdict.Decision, usedSelfReview, &res); err != nil {
+		return res, err
 	}
 	return res, nil
+}
+
+func (p *ReviewPublisher) publishMarkerAndLabel(ctx context.Context, repo forge.RepoID, prNumber int64, body string, decision reviewengine.Decision, usedSelfReview bool, res *PublishResult) error {
+	if usedSelfReview && p.tracker == nil {
+		return errors.New("pat self-review fallback requires tracker for marker comment and label")
+	}
+	if p.tracker == nil {
+		return nil
+	}
+	cm, err := p.tracker.UpsertMarkerComment(ctx, repo, prNumber, ReviewMarker, body)
+	if err != nil {
+		return fmt.Errorf("upsert marker comment: %w", err)
+	}
+	res.MarkerCommentID = cm.ID
+	if !usedSelfReview {
+		return nil
+	}
+	addLbl, remLbl := LabelReviewApproved, LabelChangesRequested
+	if decision == reviewengine.DecisionSendBack {
+		addLbl, remLbl = LabelChangesRequested, LabelReviewApproved
+	}
+	if err := p.tracker.AddLabels(ctx, repo, prNumber, []string{addLbl}); err != nil {
+		return fmt.Errorf("apply pat self-review fallback label: %w", err)
+	}
+	_ = p.tracker.RemoveLabel(ctx, repo, prNumber, remLbl)
+	res.SelfReviewLabel = addLbl
+	return nil
 }
 
 func (p *ReviewPublisher) publishCheckOrStatus(
@@ -170,14 +196,14 @@ func (p *ReviewPublisher) publishCommitStatus(
 	return nil
 }
 
-func (p *ReviewPublisher) submitReviewWith422Fallback(
+func (p *ReviewPublisher) submitReviewWithFallback(
 	ctx context.Context,
 	repo forge.RepoID,
 	prNumber int64,
 	headSHA string,
 	summaryBody string,
 	inline []forge.InlineComment,
-) (used422 bool, reviewID int64, err error) {
+) (used422 bool, usedSelfReview bool, reviewID int64, err error) {
 	rev, err := p.forge.SubmitPRReview(ctx, repo, prNumber, forge.PRReviewInput{
 		CommitID: headSHA,
 		Event:    "COMMENT",
@@ -185,10 +211,13 @@ func (p *ReviewPublisher) submitReviewWith422Fallback(
 		Comments: inline,
 	})
 	if err == nil {
-		return false, rev.ID, nil
+		return false, false, rev.ID, nil
+	}
+	if p.useCommitStatusFallback && isSelfReviewError(err) {
+		return false, true, 0, nil
 	}
 	if !isHTTPStatus(err, 422) || len(inline) == 0 {
-		return false, 0, fmt.Errorf("submit pr review: %w", err)
+		return false, false, 0, fmt.Errorf("submit pr review: %w", err)
 	}
 
 	fallbackBody := p.redact(FoldInlineCommentsIntoSummary(summaryBody, inline))
@@ -198,9 +227,16 @@ func (p *ReviewPublisher) submitReviewWith422Fallback(
 		Body:     fallbackBody,
 	})
 	if retryErr != nil {
-		return true, 0, fmt.Errorf("submit pr review 422 fallback: %w", retryErr)
+		if p.useCommitStatusFallback && isSelfReviewError(retryErr) {
+			return true, true, 0, nil
+		}
+		return true, false, 0, fmt.Errorf("submit pr review 422 fallback: %w", retryErr)
 	}
-	return true, retried.ID, nil
+	return true, false, retried.ID, nil
+}
+
+func isSelfReviewError(err error) bool {
+	return isHTTPStatus(err, 422) && strings.Contains(strings.ToLower(err.Error()), "own pull request")
 }
 
 // BuildReviewSummaryMarkdown formats a scannable Path A PR review summary body

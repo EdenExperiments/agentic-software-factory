@@ -47,6 +47,10 @@ const (
 	DefaultPathARuntime = "docker"
 	// DefaultOptInLabel is the label required when trust_policy is "label_opt_in".
 	DefaultOptInLabel = "factory:review"
+	// LabelChangesRequested is applied on PAT self-review fallback when changes are requested.
+	LabelChangesRequested = "factory:changes-requested"
+	// LabelReviewApproved is applied on PAT self-review fallback when review approves.
+	LabelReviewApproved = "factory:review-approved"
 	// PathAReviewJobKind is the canonical River job kind stored in review.river_job.
 	PathAReviewJobKind = "review.path_a_pr"
 )
@@ -239,6 +243,8 @@ type PublishResult struct {
 	InlineCommentsPosted     int
 	FoldedFindingsCount      int
 	UsedInline422Fallback    bool
+	UsedSelfReviewFallback   bool
+	SelfReviewLabel          string
 	SummaryBody              string
 }
 

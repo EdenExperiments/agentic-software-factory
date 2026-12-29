@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EdenExperiments/agentic-software-factory/internal/forge"
 	"github.com/EdenExperiments/agentic-software-factory/pkg/core"
 )
 
@@ -380,5 +381,97 @@ func TestAppAuthProvider_BlocksRedirectsAndPreventsJWTLeak(t *testing.T) {
 
 	if sinkHits.Load() != 0 {
 		t.Fatalf("cross-host redirect sink received %d requests (JWT leak!), want 0", sinkHits.Load())
+	}
+}
+
+func TestMultiOrgAppAuthProvider_AndPATSelfReviewFallback(t *testing.T) {
+	t.Parallel()
+	key, clk := generateTestRSAKey(t), &mutableClock{now: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
+	var lookupA, lookupB, tok101, tok202 atomic.Int32
+	var authByPath sync.Map
+	var commentBody string
+	var labelsAdded, labelsRemoved []string
+	exp := clk.Now().Add(time.Hour).Format(time.RFC3339)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /repos/org-a/repo-1/installation":
+			lookupA.Add(1)
+			_, _ = w.Write([]byte(`{"id":101}`))
+		case "GET /repos/org-b/repo-2/installation":
+			lookupB.Add(1)
+			_, _ = w.Write([]byte(`{"id":202}`))
+		case "POST /app/installations/101/access_tokens":
+			tok101.Add(1)
+			_, _ = w.Write([]byte(`{"token":"tok-a","expires_at":"` + exp + `"}`))
+		case "POST /app/installations/202/access_tokens":
+			tok202.Add(1)
+			_, _ = w.Write([]byte(`{"token":"tok-b","expires_at":"` + exp + `"}`))
+		case "POST /app/installations/42/access_tokens":
+			_, _ = w.Write([]byte(`{"token":"app-tok","expires_at":"` + exp + `"}`))
+		case "GET /repos/org-a/repo-1", "GET /repos/org-b/repo-2":
+			authByPath.Store(r.URL.Path, r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"id":1,"default_branch":"main","private":true}`))
+		case "POST /graphql":
+			authByPath.Store("/graphql", r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"data":{"markPullRequestReadyForReview":{"pullRequest":{"id":"PR_1"}}}}`))
+		case "POST /repos/org/app/pulls/15/reviews":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message":"Unprocessable Entity","errors":["Review Can not request changes on your own pull request"]}`))
+		case "GET /repos/org/app/issues/15/comments":
+			_, _ = w.Write([]byte(`[]`))
+		case "POST /repos/org/app/issues/15/comments":
+			var p map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			commentBody = p["body"]
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 701, "body": commentBody})
+		case "POST /repos/org/app/issues/15/labels":
+			var p struct{ Labels []string }
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			labelsAdded = append(labelsAdded, p.Labels...)
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/repos/org/app/issues/15/labels/") {
+				labelsRemoved = append(labelsRemoved, strings.TrimPrefix(r.URL.Path, "/repos/org/app/issues/15/labels/"))
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	auth, _ := NewMultiOrgAppAuthProvider(MultiOrgAppAuthConfig{AppID: 42, PrivateKey: key, BaseURL: srv.URL, Clock: clk, RepoInstallationIDs: map[string]int64{"org-b/repo-2": 202}})
+	client, _ := NewClient(ClientConfig{Auth: auth, BaseURL: srv.URL, Clock: clk})
+	ctx, repoA, repoB := context.Background(), forge.RepoID{Owner: "org-a", Name: "repo-1"}, forge.RepoID{Owner: "org-b", Name: "repo-2"}
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = client.GetRepository(ctx, repoA) }()
+	}
+	wg.Wait()
+	if _, err := client.GetRepository(ctx, repoB); err != nil {
+		t.Fatalf("GetRepository(org-b): %v", err)
+	}
+	if err := client.MarkPRReadyForReview(ctx, repoA, 5, "PR_1"); err != nil || lookupA.Load() != 1 || lookupB.Load() != 0 || tok101.Load() != 1 || tok202.Load() != 1 {
+		t.Fatalf("multi-org err=%v counts=%d/%d/%d/%d", err, lookupA.Load(), lookupB.Load(), tok101.Load(), tok202.Load())
+	}
+	a1, _ := authByPath.Load("/repos/org-a/repo-1")
+	a2, _ := authByPath.Load("/repos/org-b/repo-2")
+	ag, _ := authByPath.Load("/graphql")
+	if a1 != "Bearer tok-a" || a2 != "Bearer tok-b" || ag != "Bearer tok-a" {
+		t.Fatalf("unexpected auth headers: a=%v b=%v gql=%v", a1, a2, ag)
+	}
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example.com/steal?jwt=canary_secret", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	redirAuth, _ := NewMultiOrgAppAuthProvider(MultiOrgAppAuthConfig{AppID: 7, PrivateKey: key, BaseURL: redirSrv.URL, Clock: core.FixedClock{Time: clk.Now()}})
+	if _, err := redirAuth.ResolveInstallationID(ctx, repoA); !errors.Is(err, ErrRedirectDisallowed) || strings.Contains(err.Error(), "canary_secret") {
+		t.Fatalf("expected sanitized ErrRedirectDisallowed, got %v", err)
+	}
+	in := forge.PRReviewInput{CommitID: "sha123", Event: "REQUEST_CHANGES", Body: "Blocking", Comments: []forge.InlineComment{{Path: "auth.go", Line: 12, Body: "Use hmac.Equal"}}}
+	if rev, err := newTestClient(t, srv.URL, AuthModePAT).SubmitPRReview(ctx, forge.RepoID{Owner: "org", Name: "app"}, 15, in); err != nil || rev.ID != 701 || rev.State != "CHANGES_REQUESTED" || !strings.Contains(commentBody, reviewMarkerComment) || !strings.Contains(commentBody, "auth.go:12") || len(labelsAdded) != 1 || labelsAdded[0] != labelChangesRequested || len(labelsRemoved) != 1 || labelsRemoved[0] != labelReviewApproved {
+		t.Fatalf("PAT self-review fallback failed: rev=%+v err=%v body=%s added=%v removed=%v", rev, err, commentBody, labelsAdded, labelsRemoved)
+	}
+	if _, err := newTestClient(t, srv.URL, AuthModeApp).SubmitPRReview(ctx, forge.RepoID{Owner: "org", Name: "app"}, 15, in); err == nil {
+		t.Fatal("expected App mode to fail closed on 422 self-review error")
 	}
 }

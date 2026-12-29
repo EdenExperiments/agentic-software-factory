@@ -611,6 +611,13 @@ func initLiveFactoryStack(
 	if err != nil {
 		return nil, err
 	}
+	var repoTokenFn factory.RepoTokenProvider
+	if rtp, ok := ghAuth.(github.RepoTokenProvider); ok {
+		repoTokenFn = func(ctx context.Context, repo forge.RepoID) (string, error) {
+			tok, _, err := rtp.TokenForRepo(ctx, repo)
+			return tok, err
+		}
+	}
 	blockerWaker := &factoryBlockerWaker{}
 	var backendHolder atomic.Pointer[factory.PostgresBackend]
 	// Register retention GC, sweeps, and the late-bound factory_episode worker
@@ -625,6 +632,7 @@ func initLiveFactoryStack(
 		GitForge:      ghClient,
 		WorkTracker:   ghClient,
 		TokenProvider: ghAuth.Token,
+		RepoToken:     repoTokenFn,
 		BootID:        bootID,
 		Getenv:        getenv,
 		BlockerWaker:  blockerWaker,
@@ -666,6 +674,7 @@ func initLiveFactoryStack(
 		DockerRunner:      rtDeps.dockerRunner,
 		AutoFixExecutor:   rtDeps.autoFixExec,
 		TokenProvider:     ghAuth.Token,
+		RepoTokenProvider: repoTokenFn,
 		LLMTokenRegistry:  llmDeps.tokenReg,
 		LLMProxyWriterURL: ensureHTTPURL(cfg.LLMProxy.WriterListenAddr, llmproxy.DefaultWriterListenAddr),
 		LLMCompletion:     llmDeps.directClient,
@@ -704,17 +713,19 @@ func initLiveServers(
 	if stack.ghClient != nil {
 		pollerClient = stack.ghClient
 	}
-	poller, err := buildIngressPoller(cfg, pollerClient, opsDeps, stack.svc, logger)
-	if err != nil {
-		return nil, err
-	}
-	webhookSrv, err := buildOptionalWebhookServer(cfg, getenv, opsDeps, stack.svc)
-	if err != nil {
-		return nil, err
-	}
+	var reviewSink ingress.EventSink
 	var revMetrics core.ReviewMetricsReader
-	if stack.reviewStack != nil {
+	if stack.reviewStack != nil && stack.reviewStack.svc != nil {
+		reviewSink = stack.reviewStack.svc
 		revMetrics = stack.reviewStack.svc
+	}
+	poller, err := buildIngressPoller(cfg, pollerClient, opsDeps, stack.svc, logger, reviewSink)
+	if err != nil {
+		return nil, err
+	}
+	webhookSrv, err := buildOptionalWebhookServer(cfg, getenv, opsDeps, stack.svc, reviewSink)
+	if err != nil {
+		return nil, err
 	}
 	opsSrv, err := buildOpsServer(cfg, getenv, opsDeps.opsState, stack.riverHost, opsDeps.auditLog, stack.svc, revMetrics, opsDeps.budget, logger)
 	if err != nil {
@@ -1020,7 +1031,7 @@ func initAndRegisterRetentionGC(
 }
 
 func buildGitHubClient(cfg config.DaemonConfig, getenv func(string) string) (*github.Client, github.TokenProvider, error) {
-	auth, err := buildGitHubAuth(cfg.GitHub, getenv)
+	auth, err := buildGitHubAuth(cfg.GitHub, cfg.EnrolledRepos, getenv)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1031,9 +1042,8 @@ func buildGitHubClient(cfg config.DaemonConfig, getenv func(string) string) (*gi
 	return client, auth, nil
 }
 
-func buildGitHubAuth(ghCfg config.GitHubConfig, getenv func(string) string) (github.TokenProvider, error) {
-	mode := strings.ToLower(strings.TrimSpace(ghCfg.AuthMode))
-	switch mode {
+func buildGitHubAuth(ghCfg config.GitHubConfig, enrolled []config.EnrolledRepoConfig, getenv func(string) string) (github.TokenProvider, error) {
+	switch strings.ToLower(strings.TrimSpace(ghCfg.AuthMode)) {
 	case string(github.AuthModeApp):
 		rawKey, err := readHostFile(ghCfg.PrivateKeyPath)
 		if err != nil {
@@ -1043,16 +1053,22 @@ func buildGitHubAuth(ghCfg config.GitHubConfig, getenv func(string) string) (git
 		if err != nil {
 			return nil, fmt.Errorf("parse github app private key: %w", err)
 		}
-		instRaw := strings.TrimSpace(getenv(defaultInstallationIDEnv))
-		instID, err := strconv.ParseInt(instRaw, 10, 64)
-		if err != nil || instID <= 0 {
-			return nil, fmt.Errorf("%s must be a positive integer when github.auth_mode=app", defaultInstallationIDEnv)
+		var defaultInstID int64
+		if instRaw := strings.TrimSpace(getenv(defaultInstallationIDEnv)); instRaw != "" {
+			parsed, parseErr := strconv.ParseInt(instRaw, 10, 64)
+			if parseErr != nil || parsed <= 0 {
+				return nil, fmt.Errorf("%s must be a positive integer when set", defaultInstallationIDEnv)
+			}
+			defaultInstID = parsed
 		}
-		return github.NewAppAuthProvider(github.AppAuthConfig{
-			AppID:          ghCfg.AppID,
-			InstallationID: instID,
-			PrivateKey:     privKey,
-			Clock:          wallClock{},
+		repoOverrides := make(map[string]int64, len(enrolled))
+		for _, r := range enrolled {
+			if r.InstallationID > 0 {
+				repoOverrides[strings.TrimSpace(r.Owner)+"/"+strings.TrimSpace(r.Name)] = r.InstallationID
+			}
+		}
+		return github.NewMultiOrgAppAuthProvider(github.MultiOrgAppAuthConfig{
+			AppID: ghCfg.AppID, PrivateKey: privKey, DefaultInstallationID: defaultInstID, RepoInstallationIDs: repoOverrides, Clock: wallClock{},
 		})
 	case string(github.AuthModePAT):
 		pat := strings.TrimSpace(getenv(defaultGitHubPATEnv))
@@ -1074,13 +1090,14 @@ func buildIngressPoller(
 	opsDeps *liveOpsDeps,
 	svc *factory.Service,
 	logger *slog.Logger,
+	reviewSinks ...ingress.EventSink,
 ) (*ingress.Poller, error) {
-	activeInterval, idleInterval := resolvePollIntervals(cfg.EnrolledRepos)
 	pollerCfg := ingress.PollerConfig{
 		Repos:              enabledEnrolledRepos(cfg.EnrolledRepos),
+		RepoIntervals:      resolveRepoPollIntervals(cfg.EnrolledRepos),
 		Client:             client,
-		ActivePollInterval: activeInterval,
-		IdlePollInterval:   idleInterval,
+		ActivePollInterval: defaultActivePollInterval,
+		IdlePollInterval:   defaultIdlePollInterval,
 		OnPollError: func(repo forge.RepoID, err error) {
 			if logger != nil {
 				logger.Warn("ingress poll error", "repo", repo.String(), "error", err)
@@ -1095,8 +1112,8 @@ func buildIngressPoller(
 			pollerCfg.ProcessedEvents = opsDeps.processedEvents
 		}
 	}
+	pollerCfg.Sink = buildIngressEventSink(svc, reviewSinks...)
 	if svc != nil {
-		pollerCfg.Sink = svc
 		pollerCfg.Wakeup = svc
 		pollerCfg.Tracker = svc
 	}
@@ -1108,6 +1125,7 @@ func buildOptionalWebhookServer(
 	getenv func(string) string,
 	opsDeps *liveOpsDeps,
 	svc *factory.Service,
+	reviewSinks ...ingress.EventSink,
 ) (*http.Server, error) {
 	if !cfg.GitHub.Webhook.Enabled {
 		return nil, nil
@@ -1131,8 +1149,8 @@ func buildOptionalWebhookServer(
 			whCfg.ProcessedEvents = opsDeps.processedEvents
 		}
 	}
+	whCfg.Sink = buildIngressEventSink(svc, reviewSinks...)
 	if svc != nil {
-		whCfg.Sink = svc
 		whCfg.Wakeup = svc
 	}
 	handler, err := ingress.NewWebhookHandler(whCfg)
@@ -1316,25 +1334,22 @@ func enabledEnrolledRepos(enrolled []config.EnrolledRepoConfig) []forge.RepoID {
 	return out
 }
 
-func resolvePollIntervals(enrolled []config.EnrolledRepoConfig) (active, idle time.Duration) {
+func resolveRepoPollIntervals(enrolled []config.EnrolledRepoConfig) map[forge.RepoID]ingress.RepoPollIntervals {
+	out := make(map[forge.RepoID]ingress.RepoPollIntervals, len(enrolled))
 	for _, r := range enrolled {
 		if !r.Enabled {
 			continue
 		}
-		if a := r.ActivePollInterval.Std(); a > 0 && (active == 0 || a < active) {
-			active = a
+		active, idle := r.ActivePollInterval.Std(), r.IdlePollInterval.Std()
+		if active <= 0 {
+			active = defaultActivePollInterval
 		}
-		if i := r.IdlePollInterval.Std(); i > 0 && (idle == 0 || i < idle) {
-			idle = i
+		if idle <= 0 {
+			idle = defaultIdlePollInterval
 		}
+		out[forge.RepoID{Owner: strings.TrimSpace(r.Owner), Name: strings.TrimSpace(r.Name)}] = ingress.RepoPollIntervals{Active: active, Idle: idle}
 	}
-	if active <= 0 {
-		active = defaultActivePollInterval
-	}
-	if idle <= 0 {
-		idle = defaultIdlePollInterval
-	}
-	return active, idle
+	return out
 }
 
 func ensureHTTPURL(addr, fallback string) string {

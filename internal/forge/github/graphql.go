@@ -38,12 +38,13 @@ func (c *Client) BatchGetBlockers(
 		return result, nil
 	}
 
+	scopedCtx := withRepoScope(ctx, defaultRepo)
 	for start := 0; start < len(normalized); start += maxGraphQLBlockerBatchSize {
 		end := start + maxGraphQLBlockerBatchSize
 		if end > len(normalized) {
 			end = len(normalized)
 		}
-		if err := c.fetchBlockerBatch(ctx, normalized[start:end], result); err != nil {
+		if err := c.fetchBlockerBatch(scopedCtx, normalized[start:end], result); err != nil {
 			return nil, err
 		}
 	}

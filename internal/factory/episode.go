@@ -40,15 +40,16 @@ const EpisodeJobKind = "factory_episode"
 
 // EpisodeJobArgs holds durable coordinates for a short River execution episode.
 type EpisodeJobArgs struct {
-	TaskID       string              `json:"task_id"`
-	Repo         string              `json:"repo"`
-	IssueNumber  int64               `json:"issue_number"`
-	ClaimID      string              `json:"claim_id"`
-	ClaimEpoch   int64               `json:"claim_epoch"`
-	Lane         workflow.OriginLane `json:"lane"`
-	Round        int                 `json:"round"`
-	SnapshotHash string              `json:"snapshot_hash"`
-	OwningPaths  []string            `json:"owning_paths,omitempty"`
+	TaskID             string              `json:"task_id"`
+	Repo               string              `json:"repo"`
+	IssueNumber        int64               `json:"issue_number"`
+	ClaimID            string              `json:"claim_id"`
+	ClaimEpoch         int64               `json:"claim_epoch"`
+	Lane               workflow.OriginLane `json:"lane"`
+	Round              int                 `json:"round"`
+	SnapshotHash       string              `json:"snapshot_hash"`
+	OwningPaths        []string            `json:"owning_paths,omitempty"`
+	ConfigSnapshotJSON json.RawMessage     `json:"config_snapshot_json,omitempty"`
 }
 
 // Kind implements river.JobArgs.
@@ -233,11 +234,10 @@ func (s *Service) initEpisodeState(ctx context.Context, args EpisodeJobArgs) (*e
 	if defaultBranch == "" {
 		defaultBranch = "main"
 	}
-	rawYML, err := s.loadDefaultBranchFactoryYML(ctx, repo, defaultBranch)
+	repoCfg, err := s.resolveEpisodeRepoConfig(ctx, repo, defaultBranch, args.ConfigSnapshotJSON)
 	if err != nil {
-		return nil, false, classifyForgeError(err, "load factory.yml")
+		return nil, false, err
 	}
-	repoCfg := s.previewRepoConfig(repo.String(), rawYML)
 	issue, err := s.workTracker.GetIssue(ctx, repo, args.IssueNumber)
 	if err != nil {
 		return nil, false, classifyForgeError(err, "get issue")
@@ -266,6 +266,21 @@ func (s *Service) initEpisodeState(ctx context.Context, args EpisodeJobArgs) (*e
 		startedAt:   s.clock.Now().UTC(),
 		laneTimeout: laneTimeout,
 	}, false, nil
+}
+
+func (s *Service) resolveEpisodeRepoConfig(ctx context.Context, repo forge.RepoID, defaultBranch string, snapshotJSON json.RawMessage) (config.RepoConfig, error) {
+	if len(snapshotJSON) > 0 {
+		snapCfg, err := config.UnmarshalRepoConfigSnapshot(snapshotJSON)
+		if err != nil {
+			return config.RepoConfig{}, workflow.NewWorkflowError(workflow.ErrorClassTerminalPolicy, "episode_invalid_config_snapshot", "immutable /factory.yml claim snapshot failed verification", err)
+		}
+		return snapCfg, nil
+	}
+	rawYML, err := s.loadDefaultBranchFactoryYML(ctx, repo, defaultBranch)
+	if err != nil {
+		return config.RepoConfig{}, classifyForgeError(err, "load factory.yml")
+	}
+	return s.previewRepoConfig(repo.String(), rawYML), nil
 }
 
 func (s *Service) cleanupEpisodeDeferred(st *episodeState) {
@@ -1189,13 +1204,13 @@ func (d *episodeDriver) syncBareMirrorIfNeeded(ctx context.Context, mirrorDir, d
 		}
 		return nil
 	}
-	if d.svc.gitAuthFn == nil {
+	tok, hasProvider, tokErr := d.svc.resolveGitToken(ctx, d.st.repo)
+	if !hasProvider {
 		if err := agentruntime.EnsureBareMirror(ctx, mirrorDir, cloneURL, nil); err != nil {
 			return workflow.NewWorkflowError(workflow.ErrorClassTransientInfra, "mirror_sync_failed", "failed to sync bare mirror", err)
 		}
 		return nil
 	}
-	tok, tokErr := d.svc.gitAuthFn(ctx)
 	if tokErr != nil {
 		return workflow.NewWorkflowError(workflow.ErrorClassTransientInfra, "github_token_failed", "failed to resolve github token", tokErr)
 	}

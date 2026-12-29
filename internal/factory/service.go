@@ -51,6 +51,9 @@ var (
 // TokenProvider returns a short-lived GitHub App installation token or PAT for host git I/O.
 type TokenProvider func(ctx context.Context) (string, error)
 
+// RepoTokenProvider returns a repo-scoped GitHub App installation token or PAT for host git I/O.
+type RepoTokenProvider func(ctx context.Context, repo forge.RepoID) (string, error)
+
 // ServiceConfig configures the Tier-2 Factory Service orchestrator.
 type ServiceConfig struct {
 	DaemonConfig      config.DaemonConfig
@@ -68,6 +71,7 @@ type ServiceConfig struct {
 	AutoFixExecutor   agentruntime.ScratchCommandExecutor
 	GitPusher         GitPusher
 	TokenProvider     TokenProvider
+	RepoTokenProvider RepoTokenProvider
 	LLMTokenRegistry  *llmproxy.RunTokenRegistry
 	LLMProxyWriterURL string
 	LLMCompletion     core.LLMCompletionPort
@@ -105,6 +109,7 @@ type Service struct {
 	autoFixRunner    *agentruntime.AutoFixerRunner
 	gitPusher        GitPusher
 	gitAuthFn        TokenProvider
+	repoGitAuthFn    RepoTokenProvider
 	llmRegistry      *llmproxy.RunTokenRegistry
 	llmProxyURL      string
 	llmCompletion    core.LLMCompletionPort
@@ -178,6 +183,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		autoFixRunner:    agentruntime.NewAutoFixerRunner(cfg.AutoFixExecutor),
 		gitPusher:        pusher,
 		gitAuthFn:        cfg.TokenProvider,
+		repoGitAuthFn:    cfg.RepoTokenProvider,
 		llmRegistry:      cfg.LLMTokenRegistry,
 		llmProxyURL:      resolveWriterProxyURL(cfg),
 		llmCompletion:    cfg.LLMCompletion,
@@ -206,6 +212,18 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
+func (s *Service) resolveGitToken(ctx context.Context, repo forge.RepoID) (string, bool, error) {
+	if s.repoGitAuthFn != nil && strings.TrimSpace(repo.Owner) != "" && strings.TrimSpace(repo.Name) != "" {
+		tok, err := s.repoGitAuthFn(ctx, repo)
+		return tok, true, err
+	}
+	if s.gitAuthFn == nil {
+		return "", false, nil
+	}
+	tok, err := s.gitAuthFn(ctx)
+	return tok, true, err
+}
+
 func resolveServiceDefaultRepoConfig(cfg config.RepoConfig) config.RepoConfig {
 	if cfg.Version == 0 {
 		return config.DefaultRepoConfig()
@@ -219,6 +237,9 @@ func resolveServiceGitPusher(cfg ServiceConfig) GitPusher {
 	}
 	if cfg.DryRun {
 		return NewDryRunGitPusher(cfg.GitForge)
+	}
+	if cfg.RepoTokenProvider != nil {
+		return NewRepoAskPassGitPusher(cfg.RepoTokenProvider, cfg.TokenProvider)
 	}
 	return NewAskPassGitPusher(cfg.TokenProvider)
 }

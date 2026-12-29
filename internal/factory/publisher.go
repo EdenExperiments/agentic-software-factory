@@ -36,12 +36,18 @@ type GitPusher interface {
 // AskPassGitPusher executes hardened GIT_ASKPASS pushes with SIGKILL
 // pending_push_sha idempotency and --force-with-lease verification.
 type AskPassGitPusher struct {
-	gitAuthFn TokenProvider
+	gitAuthFn     TokenProvider
+	repoGitAuthFn RepoTokenProvider
 }
 
 // NewAskPassGitPusher constructs a live AskPassGitPusher.
 func NewAskPassGitPusher(tokenProvider TokenProvider) *AskPassGitPusher {
 	return &AskPassGitPusher{gitAuthFn: tokenProvider}
+}
+
+// NewRepoAskPassGitPusher constructs a live AskPassGitPusher with repo-scoped token resolution.
+func NewRepoAskPassGitPusher(repoProvider RepoTokenProvider, fallback TokenProvider) *AskPassGitPusher {
+	return &AskPassGitPusher{gitAuthFn: fallback, repoGitAuthFn: repoProvider}
 }
 
 // Push pushes req.RepoDir HEAD to refs/heads/<branch>, recovering idempotently if
@@ -50,7 +56,7 @@ func (p *AskPassGitPusher) Push(ctx context.Context, req PushRequest) error {
 	if strings.TrimSpace(req.RemoteURL) == "" {
 		return workflow.NewWorkflowError(workflow.ErrorClassTerminalPolicy, "push_missing_remote_url", "repository clone_url is required for git push", nil)
 	}
-	cred, err := p.resolveCred(ctx)
+	cred, err := p.resolveCred(ctx, req.Repo)
 	if err != nil {
 		return err
 	}
@@ -82,15 +88,25 @@ func (p *AskPassGitPusher) RemoteBranchSHA(ctx context.Context, req PushRequest)
 	if strings.TrimSpace(req.RemoteURL) == "" {
 		return "", false, nil
 	}
-	cred, err := p.resolveCred(ctx)
+	cred, err := p.resolveCred(ctx, req.Repo)
 	if err != nil {
 		return "", false, err
 	}
 	return agentruntime.LsRemoteBranchSHA(ctx, req.RepoDir, req.RemoteURL, req.Branch, cred)
 }
 
-func (p *AskPassGitPusher) resolveCred(ctx context.Context) (string, error) {
-	if p == nil || p.gitAuthFn == nil {
+func (p *AskPassGitPusher) resolveCred(ctx context.Context, repo forge.RepoID) (string, error) {
+	if p == nil {
+		return "", nil
+	}
+	if p.repoGitAuthFn != nil && strings.TrimSpace(repo.Owner) != "" && strings.TrimSpace(repo.Name) != "" {
+		tok, err := p.repoGitAuthFn(ctx, repo)
+		if err != nil {
+			return "", workflow.NewWorkflowError(workflow.ErrorClassTransientInfra, "push_token_failed", "failed to fetch repo git push token", err)
+		}
+		return tok, nil
+	}
+	if p.gitAuthFn == nil {
 		return "", nil
 	}
 	tok, err := p.gitAuthFn(ctx)
