@@ -144,6 +144,15 @@ func validateDaemonGitHub(gh GitHubConfig) error {
 }
 
 func validateDaemonLLMProxy(proxy LLMProxyConfig) error {
+	mode := proxy.EffectiveTransportMode()
+	if !mode.IsValid() {
+		return fmt.Errorf("llm_proxy.transport_mode invalid: %q", proxy.TransportMode)
+	}
+	if !isBlank(proxy.HostGatewayHost) {
+		if err := ValidateHostGatewayHost(proxy.HostGatewayHost); err != nil {
+			return fmt.Errorf("llm_proxy.host_gateway_host: %w", err)
+		}
+	}
 	writerPrefix, err := netip.ParsePrefix(proxy.WriterSubnet)
 	if err != nil {
 		return fmt.Errorf("llm_proxy.writer_subnet invalid CIDR: %w", err)

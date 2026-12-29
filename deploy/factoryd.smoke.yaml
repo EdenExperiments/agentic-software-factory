@@ -1,0 +1,13 @@
+# Keyless smoke config for `docker compose -f deploy/docker-compose.yml --profile smoke up`.
+version: 1
+data_dir: "/var/lib/factoryd"
+postgres: { migrator_url_env: "FACTORYD_MIGRATOR_DSN", factory_url_env: "FACTORYD_FACTORY_DSN", review_url_env: "FACTORYD_REVIEW_DSN", ops_url_env: "FACTORYD_OPS_DSN" }
+github: { auth_mode: pat, allow_public_repos: false, webhook: { enabled: false, listen_addr: "127.0.0.1:8081", secret_env: "FACTORYD_WEBHOOK_SECRET" } }
+ops: { listen_addr: "0.0.0.0:8080", bearer_token_env: "FACTORYD_OPS_TOKEN" }
+llm_proxy: { transport_mode: "containerized_host_gateway", host_gateway_host: "host.docker.internal", writer_subnet: "10.200.28.0/24", writer_listen_addr: "127.0.0.1:18080", writer_docker_network: "factory_writer_net", untrusted_subnet: "10.200.29.0/24", untrusted_listen_addr: "127.0.0.1:18082", untrusted_docker_network: "factory_untrusted_net", allowed_endpoints: ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1beta/models/{model}:generateContent", "/v1beta/models/{model}:streamGenerateContent"], providers: { smoke_model: { protocol: "openai_chat", base_url: "http://modelstub:19001", auth_mode: "none" } } }
+models: { aliases: { frontier: "smoke_model/smoke-frontier", standard: "smoke_model/smoke-standard", fast: "smoke_model/smoke-fast" }, pricing_usd_per_1m: { "smoke_model/smoke-frontier": { input: 0, output: 0, cache_read: 0, cache_write: 0 }, "smoke_model/smoke-standard": { input: 0, output: 0, cache_read: 0, cache_write: 0 }, "smoke_model/smoke-fast": { input: 0, output: 0, cache_read: 0, cache_write: 0 } } }
+budgets: { global_max_cost_usd_per_day: 10.00, default_repo_max_cost_usd_per_day: 10.00, default_max_cost_usd_per_task: { low: 2.00, medium: 5.00, high: 10.00 }, default_external_pr_max_cost_usd_per_day: 5.00, default_external_pr_max_reviews_per_hour: 10, reservation_ttl: "30m" }
+concurrency: { max_active_containers: 2, per_repo_max_active: 1 }
+sandbox: { writer_runtime: "docker", path_a_runtime: "runsc", allowed_image_prefixes: ["ghcr.io/smoke-org/factory-sandbox-"], require_digest_pinning: true }
+retention: { artifacts_ttl: "24h", clones_ttl: "12h", sessions_ttl: "24h", river_jobs_ttl: "24h", unused_cache_volumes_ttl: "24h" }
+enrolled_repos: [{ owner: "smoke-org", name: "smoke-repo", enabled: true, max_cost_usd_per_day: 10.00, active_poll_interval: "10s", idle_poll_interval: "45s" }]

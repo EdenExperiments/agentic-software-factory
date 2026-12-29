@@ -77,6 +77,8 @@ var (
 
 // DockerRunnerConfig configures hardened container execution and bridge wiring.
 type DockerRunnerConfig struct {
+	TransportMode               config.LLMProxyTransportMode
+	HostGatewayHost             string
 	Bridges                     BridgeConfig
 	WriterLLMProxyURL           string
 	UntrustedLLMProxyURL        string
@@ -121,6 +123,14 @@ func NewDockerRunner(runner CommandRunner, cfg DockerRunnerConfig) (*DockerRunne
 		runner = ExecCommandRunner{}
 	}
 	cfg = normalizeDockerRunnerConfig(cfg)
+	if !cfg.TransportMode.IsValid() {
+		return nil, fmt.Errorf("docker runner: unsupported transport_mode %q", cfg.TransportMode)
+	}
+	if cfg.TransportMode == config.LLMProxyTransportContainerizedHostGateway {
+		if err := config.ValidateHostGatewayHost(cfg.HostGatewayHost); err != nil {
+			return nil, fmt.Errorf("docker runner: invalid host_gateway_host: %w", err)
+		}
+	}
 	reconciler, err := NewBridgeReconciler(runner, cfg.Bridges)
 	if err != nil {
 		return nil, err
@@ -141,7 +151,14 @@ func NewDockerRunner(runner CommandRunner, cfg DockerRunnerConfig) (*DockerRunne
 }
 
 func normalizeDockerRunnerConfig(cfg DockerRunnerConfig) DockerRunnerConfig {
+	if cfg.TransportMode == "" {
+		cfg.TransportMode = cfg.Bridges.TransportMode
+	}
+	if cfg.TransportMode == "" {
+		cfg.TransportMode = config.LLMProxyTransportNativeBridge
+	}
 	cfg.Bridges = mergeDefaultBridgeConfig(cfg.Bridges)
+	cfg.Bridges.TransportMode = cfg.TransportMode
 	applyDefaultRunnerNetwork(&cfg)
 	applyDefaultRunnerLimits(&cfg)
 	if cfg.StopGraceSeconds <= 0 {
@@ -157,6 +174,17 @@ func normalizeDockerRunnerConfig(cfg DockerRunnerConfig) DockerRunnerConfig {
 }
 
 func applyDefaultRunnerNetwork(cfg *DockerRunnerConfig) {
+	if cfg.TransportMode == config.LLMProxyTransportContainerizedHostGateway {
+		if !hasText(cfg.HostGatewayHost) {
+			cfg.HostGatewayHost = "host.docker.internal"
+		}
+		if !hasText(cfg.WriterLLMProxyURL) {
+			cfg.WriterLLMProxyURL = "http://" + net.JoinHostPort(strings.TrimSpace(cfg.HostGatewayHost), "18080")
+		}
+		if !hasText(cfg.UntrustedLLMProxyURL) {
+			cfg.UntrustedLLMProxyURL = "http://" + net.JoinHostPort(strings.TrimSpace(cfg.HostGatewayHost), "18082")
+		}
+	}
 	if !hasText(cfg.WriterLLMProxyURL) {
 		cfg.WriterLLMProxyURL = "http://" + net.JoinHostPort(cfg.Bridges.Writer.Gateway, "18080")
 	}
@@ -1390,6 +1418,10 @@ func (d *DockerRunner) appendNetworkArgs(args []string, spec ContainerLaunchSpec
 	if err != nil {
 		return nil, err
 	}
+	if d.cfg.TransportMode == config.LLMProxyTransportContainerizedHostGateway &&
+		strings.EqualFold(strings.TrimSpace(d.cfg.HostGatewayHost), "host.docker.internal") {
+		args = append(args, "--add-host", "host.docker.internal:host-gateway")
+	}
 	return append(args, "--network", bridgeSpec.Name), nil
 }
 
@@ -1550,7 +1582,8 @@ func (d *DockerRunner) populateNetworkProxyEnv(env map[string]string, spec Conta
 		env["GOOGLE_GEMINI_BASE_URL"] = proxyURL
 	}
 	cred := strings.TrimSpace(spec.ProxyAuthCred)
-	if spec.RequireProxyCred && !hasText(cred) {
+	requireCred := spec.RequireProxyCred || d.cfg.TransportMode == config.LLMProxyTransportContainerizedHostGateway
+	if requireCred && !hasText(cred) {
 		return workflow.NewWorkflowError(
 			workflow.ErrorClassTerminalPolicy,
 			"sandbox_missing_run_cred",

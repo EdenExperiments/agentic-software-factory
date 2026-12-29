@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment: { POSTGRES_DB: "${POSTGRES_DB:-factory}", POSTGRES_USER: "${POSTGRES_USER:-postgres}", POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-postgres_local_dev}" }
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["postgres_data:/var/lib/postgresql/data", "./postgres/init:/docker-entrypoint-initdb.d:ro"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-factory}"], interval: 5s, timeout: 5s, retries: 10 }
+  migrate:
+    build: { context: .., dockerfile: Dockerfile }
+    restart: "no"
+    depends_on: { postgres: { condition: service_healthy } }
+    environment: { FACTORYD_MIGRATOR_DSN: "${FACTORYD_MIGRATOR_DSN:-postgres://migrator_role:migrator_local_dev@postgres:5432/factory?sslmode=disable}" }
+    volumes: ["${FACTORYD_CONFIG_FILE:-./factoryd.smoke.yaml}:/etc/factoryd/factoryd.yaml:ro"]
+    command: ["migrate", "--config", "/etc/factoryd/factoryd.yaml"]
+  sandbox-images:
+    image: docker:27-cli
+    profiles: ["live"]
+    restart: "no"
+    environment: { FACTORYD_SANDBOX_IMAGE: "${FACTORYD_SANDBOX_IMAGE:-ghcr.io/your-org/factory-sandbox-go:local}" }
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["docker image inspect \"$$FACTORYD_SANDBOX_IMAGE\" >/dev/null 2>&1 || docker pull \"$$FACTORYD_SANDBOX_IMAGE\""]
+  factoryd:
+    build: { context: .., dockerfile: Dockerfile }
+    profiles: ["live"]
+    restart: unless-stopped
+    depends_on: { migrate: { condition: service_completed_successfully }, sandbox-images: { condition: service_completed_successfully } }
+    environment: { FACTORYD_FACTORY_DSN: "${FACTORYD_FACTORY_DSN:-postgres://factory_role:factory_local_dev@postgres:5432/factory?sslmode=disable}", FACTORYD_REVIEW_DSN: "${FACTORYD_REVIEW_DSN:-postgres://review_role:review_local_dev@postgres:5432/factory?sslmode=disable}", FACTORYD_OPS_DSN: "${FACTORYD_OPS_DSN:-postgres://ops_role:ops_local_dev@postgres:5432/factory?sslmode=disable}", FACTORYD_OPS_TOKEN: "${FACTORYD_OPS_TOKEN:-local-dev-ops-bearer}" }
+    ports: ["127.0.0.1:8080:8080"]
+    volumes: ["${FACTORYD_CONFIG_FILE:-../configs/factoryd.example.yaml}:/etc/factoryd/factoryd.yaml:ro", "factoryd_data:/var/lib/factoryd"]
+    command: ["run", "--config", "/etc/factoryd/factoryd.yaml"]
+  modelstub:
+    build: { context: .., dockerfile: Dockerfile }
+    profiles: ["smoke"]
+    restart: unless-stopped
+    command: ["smoke-stub", "--mode", "model", "--listen", "0.0.0.0:19001"]
+    ports: ["127.0.0.1:19001:19001"]
+    healthcheck: { test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/19001 && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q modelstub <&3"], interval: 5s, timeout: 3s, retries: 10 }
+  gitstub:
+    build: { context: .., dockerfile: Dockerfile }
+    profiles: ["smoke"]
+    restart: unless-stopped
+    command: ["smoke-stub", "--mode", "git", "--listen", "0.0.0.0:19002"]
+    ports: ["127.0.0.1:19002:19002"]
+    healthcheck: { test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/19002 && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q gitstub <&3"], interval: 5s, timeout: 3s, retries: 10 }
+  factoryd-smoke:
+    build: { context: .., dockerfile: Dockerfile }
+    profiles: ["smoke"]
+    restart: unless-stopped
+    depends_on: { migrate: { condition: service_completed_successfully }, modelstub: { condition: service_healthy }, gitstub: { condition: service_healthy } }
+    environment: { FACTORYD_OPS_TOKEN: "${FACTORYD_OPS_TOKEN:-local-smoke-ops-bearer}" }
+    ports: ["127.0.0.1:8080:8080"]
+    volumes: ["./factoryd.smoke.yaml:/etc/factoryd/factoryd.yaml:ro", "factoryd_smoke_data:/var/lib/factoryd"]
+    command: ["run", "--config", "/etc/factoryd/factoryd.yaml", "--dry-run"]
+volumes:
+  postgres_data:
+  factoryd_data:
+  factoryd_smoke_data:

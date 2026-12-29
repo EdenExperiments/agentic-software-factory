@@ -127,7 +127,18 @@ func validateProviderIP(scheme string, a netip.Addr) error {
 	return nil
 }
 
+// ValidateHostGatewayHost validates a hostname or IP for containerized_host_gateway mode.
+func ValidateHostGatewayHost(raw string) error {
+	host := strings.TrimSpace(raw)
+	if host == "" || strings.ContainsAny(host, " \t\r\n/\\:@?#[];") {
+		return fmt.Errorf("invalid host %q", raw)
+	}
+	return validateProviderHost("http", host)
+}
+
 func normalizeDaemonProviders(proxy *LLMProxyConfig) {
+	proxy.TransportMode = proxy.EffectiveTransportMode()
+	proxy.HostGatewayHost = strings.TrimSpace(proxy.HostGatewayHost)
 	for name, pcfg := range proxy.Providers {
 		if proto, ok := pcfg.EffectiveProtocol(name); ok {
 			pcfg.Protocol = proto

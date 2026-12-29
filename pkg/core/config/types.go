@@ -269,8 +269,25 @@ type OpsConfig struct {
 	BearerTokenEnv string `yaml:"bearer_token_env"`
 }
 
+// LLMProxyTransportMode selects how sandbox containers reach internal/llmproxy.
+type LLMProxyTransportMode string
+
+const (
+	// LLMProxyTransportNativeBridge binds proxies directly on Linux --internal bridge gateways.
+	LLMProxyTransportNativeBridge LLMProxyTransportMode = "native_bridge"
+	// LLMProxyTransportContainerizedHostGateway routes sandboxes via host.docker.internal or a configured container-network host.
+	LLMProxyTransportContainerizedHostGateway LLMProxyTransportMode = "containerized_host_gateway"
+)
+
+// IsValid reports whether m is a supported LLMProxyTransportMode.
+func (m LLMProxyTransportMode) IsValid() bool {
+	return m == LLMProxyTransportNativeBridge || m == LLMProxyTransportContainerizedHostGateway
+}
+
 // LLMProxyConfig configures the dual isolated --internal LLM proxy bridges.
 type LLMProxyConfig struct {
+	TransportMode          LLMProxyTransportMode     `yaml:"transport_mode,omitempty"`
+	HostGatewayHost        string                    `yaml:"host_gateway_host,omitempty"`
 	WriterSubnet           string                    `yaml:"writer_subnet"`
 	WriterListenAddr       string                    `yaml:"writer_listen_addr"`
 	WriterDockerNetwork    string                    `yaml:"writer_docker_network"`
@@ -279,6 +296,22 @@ type LLMProxyConfig struct {
 	UntrustedDockerNetwork string                    `yaml:"untrusted_docker_network"`
 	AllowedEndpoints       []string                  `yaml:"allowed_endpoints"`
 	Providers              map[string]ProviderConfig `yaml:"providers"`
+}
+
+// EffectiveTransportMode returns the normalized transport_mode, defaulting to native_bridge.
+func (c LLMProxyConfig) EffectiveTransportMode() LLMProxyTransportMode {
+	if mode := LLMProxyTransportMode(strings.ToLower(strings.TrimSpace(string(c.TransportMode)))); mode != "" {
+		return mode
+	}
+	return LLMProxyTransportNativeBridge
+}
+
+// EffectiveHostGatewayHost returns the trimmed host_gateway_host or "host.docker.internal".
+func (c LLMProxyConfig) EffectiveHostGatewayHost() string {
+	if host := strings.TrimSpace(c.HostGatewayHost); host != "" {
+		return host
+	}
+	return "host.docker.internal"
 }
 
 // ProviderConfig defines an arbitrary named upstream LLM provider's wire
